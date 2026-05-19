@@ -2995,6 +2995,33 @@ static int btusb_recv_event_realtek(struct hci_dev *hdev, struct sk_buff *skb)
 	return hci_recv_frame(hdev, skb);
 }
 
+/*
+ * The ACL OUT endpoint shares its number with the bulk IN one. Some modules
+ * list an extra bulk OUT endpoint ahead of it.
+ */
+static void btusb_mtk_find_bulk_tx_ep(struct usb_interface *intf,
+				      struct btusb_data *data)
+{
+	struct usb_host_interface *alt = intf->cur_altsetting;
+	int num = usb_endpoint_num(data->bulk_rx_ep);
+	int i;
+
+	if (usb_endpoint_num(data->bulk_tx_ep) == num)
+		return;
+
+	for (i = 0; i < alt->desc.bNumEndpoints; i++) {
+		struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
+
+		if (usb_endpoint_is_bulk_out(ep) && usb_endpoint_num(ep) == num) {
+			dev_dbg(&intf->dev, "using bulk OUT 0x%02x instead of 0x%02x\n",
+				ep->bEndpointAddress,
+				data->bulk_tx_ep->bEndpointAddress);
+			data->bulk_tx_ep = ep;
+			return;
+		}
+	}
+}
+
 static void btusb_mtk_claim_iso_intf(struct btusb_data *data)
 {
 	struct btmtk_data *btmtk_data;
@@ -4621,6 +4648,7 @@ static int btusb_probe(struct usb_interface *intf,
 		hdev->reset = btmtk_reset_sync;
 		hdev->set_bdaddr = btmtk_set_bdaddr;
 		hdev->send = btusb_send_frame_mtk;
+		btusb_mtk_find_bulk_tx_ep(intf, data);
 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN);
 		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
 		data->recv_acl = btmtk_usb_recv_acl;
