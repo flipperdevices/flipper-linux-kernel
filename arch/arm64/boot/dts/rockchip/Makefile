@@ -182,7 +182,6 @@ dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-evb1-v10-pcie1.dtbo
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-evb2-v10.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-rev-f0b0c1.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-rev-f0b1c2.dtb
-dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-i2c2-free.dtbo
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-i2c3.dtbo
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-i2c4.dtbo
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-pwm2ch4.dtbo
@@ -354,10 +353,6 @@ rk3576-evb1-v10-pcie1-dtbs := rk3576-evb1-v10.dtb \
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-rev-f0b0c1-dp-4k-hdmi-2.5k.dtb
 rk3576-flipper-one-rev-f0b0c1-dp-4k-hdmi-2.5k-dtbs := rk3576-flipper-one-rev-f0b0c1.dtb \
 	rk3576-dp-4k-hdmi-2.5k.dtbo
-
-dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-rev-f0b0c1-i2c2-free.dtb
-rk3576-flipper-one-rev-f0b0c1-i2c2-free-dtbs := rk3576-flipper-one-rev-f0b0c1.dtb \
-	rk3576-flipper-one-i2c2-free.dtbo
 
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3576-flipper-one-rev-f0b1c2-i2c3.dtb
 rk3576-flipper-one-rev-f0b1c2-i2c3-dtbs := rk3576-flipper-one-rev-f0b1c2.dtb \

@@ -10,7 +10,6 @@
 #include <dt-bindings/mfd/flipper,one-mcu.h>
 #include <dt-bindings/pinctrl/rockchip.h>
 #include <dt-bindings/soc/rockchip,vop2.h>
-#include <dt-bindings/usb/pd.h>
 #include "rk3576.dtsi"
 
 / {
@@ -47,13 +46,6 @@
 				remote-endpoint = <&hdmi_out_con>;
 			};
 		};
-	};
-
-	/* Charger input, system voltage and die temperature */
-	iio-hwmon {
-		compatible = "iio-hwmon";
-		io-channels = <&charger 0>, <&charger 1>, <&charger 2>,
-			      <&charger 4>;
 	};
 
 	leds {
@@ -98,13 +90,11 @@
 
 	gpio_vcc3v3: regulator-vcc3v3-extgpio {
 		compatible = "regulator-fixed";
-		enable-active-high;
 		regulator-name = "gpio_vcc3v3";
 		regulator-boot-on;
 		regulator-always-on;
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
-		gpios = <&gpio_expander 0xe GPIO_ACTIVE_HIGH>;
 		vin-supply = <&vcc3v3_control>;
 	};
 
@@ -145,22 +135,20 @@
 
 	gpio_vcc5v0: regulator-vcc5v0-extgpio {
 		compatible = "regulator-fixed";
-		enable-active-high;
 		regulator-name = "gpio_vcc5v0";
 		regulator-boot-on;
 		regulator-always-on;
 		regulator-min-microvolt = <5000000>;
 		regulator-max-microvolt = <5000000>;
-		gpios = <&gpio_expander 0xd GPIO_ACTIVE_HIGH>;
 	};
 
 	vusb_typea_up: regulator-vcc5v0-vusb-typea-up {
 		compatible = "regulator-fixed";
-		enable-active-high;
 		regulator-name = "vusb_typea_up";
+		regulator-boot-on;
+		regulator-always-on;
 		regulator-min-microvolt = <5000000>;
 		regulator-max-microvolt = <5000000>;
-		gpios = <&gpio_expander 0xa GPIO_ACTIVE_HIGH>;
 		vin-supply = <&vcc5v0_device_s0>;
 	};
 
@@ -214,11 +202,11 @@
 
 	vdd1v1_hub: regulator-vdd-1v1-hub {
 		compatible = "regulator-fixed";
-		enable-active-high;
 		regulator-name = "vdd1v1_hub";
+		regulator-boot-on;
+		regulator-always-on;
 		regulator-min-microvolt = <1100000>;
 		regulator-max-microvolt = <1100000>;
-		gpios = <&gpio_expander 0x9 GPIO_ACTIVE_HIGH>;
 		vin-supply = <&vcc5v0_sys_s5>;
 	};
 
@@ -340,16 +328,6 @@
 		};
 	};
 
-	/* On the battery flex, read by the charger TS pin from REGN */
-	thermistor_battery: thermistor-battery {
-		compatible = "murata,ncp15xh103";
-		io-channels = <&charger 3>;
-		pullup-uv = <5000000>;
-		pullup-ohm = <5230>;
-		pulldown-ohm = <31600>;
-		#thermal-sensor-cells = <0>;
-	};
-
 	typea_up_con: usb-a-connector {
 		compatible = "usb-a-connector";
 		data-role = "host";
@@ -397,7 +375,7 @@
 			port@1 {
 				reg = <1>;
 				typec_up_con_ss: endpoint {
-					remote-endpoint = <&usb_mux_in>;
+					remote-endpoint = <&hub_3_0_ds3>;
 				};
 			};
 		};
@@ -558,6 +536,48 @@
 		interrupt-controller;
 		#interrupt-cells = <1>;
 		wakeup-source;
+
+		typec {
+			compatible = "flipper,one-typec";
+
+			connector {
+				compatible = "usb-c-connector";
+				label = "USB-C";
+				data-role = "dual";
+				power-role = "dual";
+
+				altmodes {
+					displayport {
+						svid = /bits/ 16 <0xff01>;
+						vdo = <0x00001c46>;
+					};
+				};
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+						usbc0_hs: endpoint {
+							remote-endpoint = <&usb_drd0_hs_ep>;
+						};
+					};
+					port@1 {
+						reg = <1>;
+						usbc0_ss: endpoint {
+							remote-endpoint = <&usbdp_phy_ss_out>;
+						};
+					};
+					port@2 {
+						reg = <2>;
+						usbc0_sbu: endpoint {
+							remote-endpoint = <&usbdp_phy0_dp_out>;
+						};
+					};
+				};
+			};
+		};
 	};
 };
 
@@ -943,448 +963,6 @@
 	scl-gpios = <&gpio0 RK_PB7 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 	sda-gpios = <&gpio0 RK_PC0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 	status = "okay";
-
-	gpio_expander: gpio@20 {
-		reg = <0x20>;
-		gpio-controller;
-		#gpio-cells = <2>;
-		#interrupt-cells = <2>;
-		interrupt-controller;
-		interrupt-parent = <&gpio2>;
-		interrupts = <RK_PA7 IRQ_TYPE_LEVEL_LOW>;
-		pinctrl-0 = <&expander_int>;
-		pinctrl-names = "default";
-		vcc-supply = <&vcc3v3_control>;
-
-		usb2-switch-hog {
-			gpios = <8 GPIO_ACTIVE_HIGH>;
-			output-high;
-			line-name = "Main Type-C USB 2.0 pins switch to CPU";
-			gpio-hog;
-		};
-
-		vcc5v0-sys-s5-hog {
-			gpios = <0xc GPIO_ACTIVE_HIGH>;
-			output-high;
-			line-name = "Main power supply to the system PMIC";
-			gpio-hog;
-		};
-	};
-
-	usbc0: typec-portc@22 {
-		compatible = "fcs,fusb302";
-		reg = <0x22>;
-		vbus-supply = <&vusb_typec>;
-
-		connector {
-			compatible = "usb-c-connector";
-			label = "USB-C1";
-			charging-adapter-pdp-milliwatt = <60000>;
-			data-role = "dual";
-			pd-revision = /bits/ 8 <0x3 0x1 0x1 0x8>;
-			power-role = "dual";
-			self-powered;
-			sink-vdos = <VDO_IDH(1, 1, IDH_PTYPE_PERIPH, 0,
-					     IDH_PTYPE_DFP_HOST, 2, 0x37c1)
-				     VDO_CERT(0x0)
-				     VDO_PRODUCT(0xf12f, 0x0)
-				     VDO_UFP(UFP_VDO_VER1_2,
-					     (DEV_USB2_CAPABLE | DEV_USB3_CAPABLE),
-					     UFP_RECEPTACLE, 0, AMA_VCONN_NOT_REQ, 0,
-					     UFP_ALTMODE_NOT_SUPP, UFP_USB32_GEN1)
-				     /* padding */ 0
-				     VDO_DFP(DFP_VDO_VER1_1,
-					     (HOST_USB2_CAPABLE | HOST_USB3_CAPABLE),
-					     DFP_RECEPTACLE, 0)>;
-			sink-vdos-v1 = <VDO_IDH(1, 1, IDH_PTYPE_PERIPH, 0, 0, 0, 0x37c1)
-					VDO_CERT(0x0)
-					VDO_PRODUCT(0xf12f, 0x0)>;
-			try-power-role = "sink";
-
-			altmodes {
-				displayport {
-					svid = /bits/ 16 <0xff01>;
-					vdo = <0x00001c46>;
-				};
-			};
-
-			capabilities {
-				/* vSafe5V only */
-				caps-0 {
-					op-sink-microwatt = <15000000>;
-					sink-pdos = <PDO_FIXED(5000, 3000,
-							       PDO_FIXED_DUAL_ROLE |
-							       PDO_FIXED_HIGHER_CAP |
-							       PDO_FIXED_USB_COMM |
-							       PDO_FIXED_DATA_SWAP)
-						     PDO_VAR(3600, 24000, 3300)
-						     PDO_SPR_AVS_SNK_APDO(3300, 3300)
-						     PDO_PPS_APDO(3600, 24000, 3300)>;
-					source-pdos = <PDO_FIXED(5000, 3000,
-								 PDO_FIXED_DUAL_ROLE |
-								 PDO_FIXED_USB_COMM |
-								 PDO_FIXED_DATA_SWAP)>;
-				};
-
-				/* Up to 18W, which the battery sustains until empty */
-				caps-1 {
-					op-sink-microwatt = <15000000>;
-					sink-pdos = <PDO_FIXED(5000, 3000,
-							       PDO_FIXED_DUAL_ROLE |
-							       PDO_FIXED_HIGHER_CAP |
-							       PDO_FIXED_USB_COMM |
-							       PDO_FIXED_DATA_SWAP)
-						     PDO_VAR(3600, 24000, 3300)
-						     PDO_SPR_AVS_SNK_APDO(3300, 3300)
-						     PDO_PPS_APDO(3600, 24000, 3300)>;
-					source-pdos = <PDO_FIXED(5000, 3000,
-								 PDO_FIXED_DUAL_ROLE |
-								 PDO_FIXED_USB_COMM |
-								 PDO_FIXED_DATA_SWAP)
-						       PDO_FIXED(9000, 2000, 0)
-						       PDO_FIXED(12000, 1500, 0)
-						       PDO_FIXED(15000, 1100, 0)
-						       PDO_FIXED(20000, 750, 0)
-						       PDO_VAR(5000, 20000, 750)>;
-				};
-
-				/* 27W, until the battery overheats in about 20 minutes */
-				caps-2 {
-					op-sink-microwatt = <15000000>;
-					sink-pdos = <PDO_FIXED(5000, 3000,
-							       PDO_FIXED_DUAL_ROLE |
-							       PDO_FIXED_HIGHER_CAP |
-							       PDO_FIXED_USB_COMM |
-							       PDO_FIXED_DATA_SWAP)
-						     PDO_VAR(3600, 24000, 3300)
-						     PDO_SPR_AVS_SNK_APDO(3300, 3300)
-						     PDO_PPS_APDO(3600, 24000, 3300)>;
-					source-pdos = <PDO_FIXED(5000, 3000,
-								 PDO_FIXED_DUAL_ROLE |
-								 PDO_FIXED_USB_COMM |
-								 PDO_FIXED_DATA_SWAP)
-						       PDO_FIXED(9000, 3000, 0)
-						       PDO_FIXED(12000, 2250, 0)
-						       PDO_FIXED(15000, 1800, 0)
-						       PDO_FIXED(20000, 1350, 0)
-						       PDO_VAR(5000, 20000, 1350)>;
-				};
-
-				/*
-				 * Charging only, from fixed supplies up to 15V, 12V
-				 * and 9V: a source that offers more is held to a lower
-				 * voltage, at which the charger loses less power
-				 */
-				caps-3 {
-					op-sink-microwatt = <15000000>;
-					sink-pdos = <PDO_FIXED(5000, 3000,
-							       PDO_FIXED_DUAL_ROLE |
-							       PDO_FIXED_HIGHER_CAP |
-							       PDO_FIXED_USB_COMM |
-							       PDO_FIXED_DATA_SWAP)
-						     PDO_VAR(3600, 15000, 3300)>;
-					source-pdos = <PDO_FIXED(5000, 3000,
-								 PDO_FIXED_DUAL_ROLE |
-								 PDO_FIXED_USB_COMM |
-								 PDO_FIXED_DATA_SWAP)>;
-				};
-
-				caps-4 {
-					op-sink-microwatt = <15000000>;
-					sink-pdos = <PDO_FIXED(5000, 3000,
-							       PDO_FIXED_DUAL_ROLE |
-							       PDO_FIXED_HIGHER_CAP |
-							       PDO_FIXED_USB_COMM |
-							       PDO_FIXED_DATA_SWAP)
-						     PDO_VAR(3600, 12000, 3300)>;
-					source-pdos = <PDO_FIXED(5000, 3000,
-								 PDO_FIXED_DUAL_ROLE |
-								 PDO_FIXED_USB_COMM |
-								 PDO_FIXED_DATA_SWAP)>;
-				};
-
-				caps-5 {
-					op-sink-microwatt = <15000000>;
-					sink-pdos = <PDO_FIXED(5000, 3000,
-							       PDO_FIXED_DUAL_ROLE |
-							       PDO_FIXED_HIGHER_CAP |
-							       PDO_FIXED_USB_COMM |
-							       PDO_FIXED_DATA_SWAP)
-						     PDO_VAR(3600, 9000, 3300)>;
-					source-pdos = <PDO_FIXED(5000, 3000,
-								 PDO_FIXED_DUAL_ROLE |
-								 PDO_FIXED_USB_COMM |
-								 PDO_FIXED_DATA_SWAP)>;
-				};
-			};
-
-			ports {
-				#address-cells = <1>;
-				#size-cells = <0>;
-
-				port@0 {
-					reg = <0>;
-					usbc0_hs: endpoint {
-						remote-endpoint = <&usb_drd0_hs_ep>;
-					};
-				};
-				port@1 {
-					reg = <1>;
-					usbc0_ss: endpoint {
-						remote-endpoint = <&usbdp_phy_ss_out>;
-					};
-				};
-				port@2 {
-					reg = <2>;
-					usbc0_sbu: endpoint {
-						remote-endpoint = <&usbdp_phy0_dp_out>;
-					};
-				};
-			};
-		};
-	};
-
-	ina4_1: power-sensor@40 {
-		compatible = "ti,ina4230";
-		reg = <0x40>;
-		vs-supply = <&vcc3v3_control>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		input@0 {
-			reg = <0>;
-			label = "vdd_0v75_s3";
-			shunt-resistor-micro-ohms = <50000>;
-			ti,maximum-expected-current-microamp = <300000>;
-		};
-
-		input@1 {
-			reg = <1>;
-			label = "vcc_3v3_control";
-			shunt-resistor-micro-ohms = <10000>;
-			ti,maximum-expected-current-microamp = <4000000>;
-		};
-
-		input@2 {
-			reg = <2>;
-			label = "vdd0v85_ddr_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <3000000>;
-		};
-
-		input@3 {
-			reg = <3>;
-			label = "vcc_3v3_s3";
-			shunt-resistor-micro-ohms = <10000>;
-			ti,maximum-expected-current-microamp = <5000000>;
-		};
-	};
-
-	ina4_2: power-sensor@41 {
-		compatible = "ti,ina4230";
-		reg = <0x41>;
-		vs-supply = <&vcc3v3_control>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		input@0 {
-			reg = <0>;
-			label = "vddq0v51_ddr_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <3000000>;
-		};
-
-		input@1 {
-			reg = <1>;
-			label = "vdd0v75_npu_s0";
-			shunt-resistor-micro-ohms = <10000>;
-			ti,maximum-expected-current-microamp = <5000000>;
-		};
-
-		input@2 {
-			reg = <2>;
-			label = "vdd0v75_gpu_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <3000000>;
-		};
-
-		input@3 {
-			reg = <3>;
-			label = "vdd0v75_logic_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <3000000>;
-		};
-	};
-
-	ina4_3: power-sensor@43 {
-		compatible = "ti,ina4230";
-		reg = <0x43>;
-		vs-supply = <&vcc3v3_control>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		input@0 {
-			reg = <0>;
-			label = "vdd0v75_cpu_big_s0";
-			shunt-resistor-micro-ohms = <10000>;
-			ti,maximum-expected-current-microamp = <6500000>;
-		};
-
-		input@1 {
-			reg = <1>;
-			label = "vdda_1v2_s0";
-			shunt-resistor-micro-ohms = <50000>;
-			ti,maximum-expected-current-microamp = <300000>;
-		};
-
-		input@2 {
-			reg = <2>;
-			label = "vcca_1v8_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <500000>;
-		};
-
-		input@3 {
-			reg = <3>;
-			label = "vdd0v75_cpu_lit_s0";
-			shunt-resistor-micro-ohms = <10000>;
-			ti,maximum-expected-current-microamp = <5000000>;
-		};
-	};
-
-	ina4_4: power-sensor@44 {
-		compatible = "ti,ina4230";
-		reg = <0x44>;
-		vs-supply = <&vcc3v3_control>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		input@0 {
-			reg = <0>;
-			label = "vdda_0v75_s0";
-			shunt-resistor-micro-ohms = <50000>;
-			ti,maximum-expected-current-microamp = <300000>;
-		};
-
-		input@1 {
-			reg = <1>;
-			label = "vdda_0v85_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <500000>;
-		};
-
-		input@2 {
-			reg = <2>;
-			label = "vdda0v75_hdmi_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <500000>;
-		};
-
-		input@3 {
-			reg = <3>;
-			label = "vdda0v85_ddr_pll_s0";
-			shunt-resistor-micro-ohms = <50000>;
-			ti,maximum-expected-current-microamp = <300000>;
-		};
-	};
-
-	ina_sys: power-sensor@45 {
-		compatible = "ti,ina219";
-		reg = <0x45>;
-		#io-channel-cells = <1>;
-		label = "vcc8v4_sys";
-		vs-supply = <&vcc3v3_control>;
-	};
-
-	ina4_5: power-sensor@46 {
-		compatible = "ti,ina4230";
-		reg = <0x46>;
-		vs-supply = <&vcc3v3_control>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		input@0 {
-			reg = <0>;
-			label = "vcca_3v3_s0";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <500000>;
-		};
-
-		input@1 {
-			reg = <1>;
-			label = "vccio_3v3_sd_s0";
-			shunt-resistor-micro-ohms = <50000>;
-			ti,maximum-expected-current-microamp = <300000>;
-		};
-
-		input@2 {
-			reg = <2>;
-			label = "vdd2_1v05_ddr_s3";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <2500000>;
-		};
-
-		input@3 {
-			reg = <3>;
-			label = "vcc_1v8_s3";
-			shunt-resistor-micro-ohms = <20000>;
-			ti,maximum-expected-current-microamp = <3000000>;
-		};
-	};
-
-	usbmux: usb-mux@47 {
-		compatible = "ti,hd3ss3220";
-		reg = <0x47>;
-		vdd5-supply = <&vcc5v0_device_s0>;
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-				usb_mux_in: endpoint {
-					remote-endpoint = <&typec_up_con_ss>;
-				};
-			};
-
-			port@1 {
-				reg = <1>;
-				usb_mux_out: endpoint {
-					remote-endpoint = <&hub_3_0_ds3>;
-				};
-			};
-		};
-	};
-
-	gauge: fuel-gauge@55 {
-		compatible = "ti,bq28z620";
-		reg = <0x55>;
-		monitored-battery = <&battery>;
-		power-supplies = <&charger>;
-	};
-
-	charger: charger@6b {
-		reg = <0x6b>;
-		#cooling-cells = <2>;
-		#io-channel-cells = <1>;
-		input-current-limit-microamp = <3300000>;
-		interrupt-parent = <&gpio_expander>;
-		interrupts = <2 IRQ_TYPE_EDGE_FALLING>;
-		monitored-battery = <&battery>;
-		power-supplies = <&u2phy0_otg>;
-
-		regulators {
-			vusb_typec: vbus {
-				regulator-active-discharge = <1>;
-				regulator-max-microamp = <3320000>;
-				regulator-max-microvolt = <22000000>;
-				regulator-min-microamp = <0>;
-				regulator-min-microvolt = <2800000>;
-				regulator-name = "vusb_typec";
-			};
-		};
-	};
 };
 
 &i2c5 {
@@ -1711,84 +1289,11 @@
 	};
 };
 
-&thermal_zones {
-	/*
-	 * Charge current down by a tenth per degree from 40C, to half at 44C,
-	 * ahead of the charger's own 45C warm range. One fixed state per trip,
-	 * so that only crossing a trip changes it, not the sensor's noise.
-	 */
-	battery-thermal {
-		polling-delay-passive = <5000>;
-		polling-delay = <30000>;
-		thermal-sensors = <&thermistor_battery>;
-
-		trips {
-			battery_warm0: battery-warm0 {
-				temperature = <40000>;
-				hysteresis = <1000>;
-				type = "passive";
-			};
-
-			battery_warm1: battery-warm1 {
-				temperature = <41000>;
-				hysteresis = <1000>;
-				type = "passive";
-			};
-
-			battery_warm2: battery-warm2 {
-				temperature = <42000>;
-				hysteresis = <1000>;
-				type = "passive";
-			};
-
-			battery_warm3: battery-warm3 {
-				temperature = <43000>;
-				hysteresis = <1000>;
-				type = "passive";
-			};
-
-			battery_warm4: battery-warm4 {
-				temperature = <44000>;
-				hysteresis = <1000>;
-				type = "passive";
-			};
-		};
-
-		cooling-maps {
-			map0 {
-				trip = <&battery_warm0>;
-				cooling-device = <&charger 1 1>;
-			};
-
-			map1 {
-				trip = <&battery_warm1>;
-				cooling-device = <&charger 2 2>;
-			};
-
-			map2 {
-				trip = <&battery_warm2>;
-				cooling-device = <&charger 3 3>;
-			};
-
-			map3 {
-				trip = <&battery_warm3>;
-				cooling-device = <&charger 4 4>;
-			};
-
-			map4 {
-				trip = <&battery_warm4>;
-				cooling-device = <&charger 5 5>;
-			};
-		};
-	};
-};
-
 &u2phy0 {
 	status = "okay";
 };
 
 &u2phy0_otg {
-	power-supplies = <&usbc0>;
 	status = "okay";
 };
 
@@ -1989,7 +1494,7 @@
 			port@3 {
 				reg = <3>;
 				hub_3_0_ds3: endpoint {
-					remote-endpoint = <&usb_mux_out>;
+					remote-endpoint = <&typec_up_con_ss>;
 				};
 			};
 
