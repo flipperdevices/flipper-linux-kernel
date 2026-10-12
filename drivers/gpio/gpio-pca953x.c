@@ -24,6 +24,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
@@ -232,6 +233,8 @@ struct pca953x_chip {
 	DECLARE_BITMAP(irq_trig_fall, MAX_LINE);
 	DECLARE_BITMAP(irq_trig_level_high, MAX_LINE);
 	DECLARE_BITMAP(irq_trig_level_low, MAX_LINE);
+	bool irq_level_recheck;
+	DECLARE_BITMAP(irq_level_active, MAX_LINE);
 #endif
 	atomic_t wakeup_path;
 
@@ -834,6 +837,19 @@ static void pca953x_irq_unmask(struct irq_data *d)
 	set_bit(hwirq, chip->irq_mask);
 }
 
+static void pca953x_irq_enable(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	struct pca953x_chip *chip = gpiochip_get_data(gc);
+	irq_hw_number_t hwirq = irqd_to_hwirq(d);
+
+	pca953x_irq_unmask(d);
+
+	if (test_bit(hwirq, chip->irq_trig_level_low) ||
+	    test_bit(hwirq, chip->irq_trig_level_high))
+		chip->irq_level_recheck = true;
+}
+
 static int pca953x_irq_set_wake(struct irq_data *d, unsigned int on)
 {
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
@@ -850,6 +866,21 @@ static int pca953x_irq_set_wake(struct irq_data *d, unsigned int on)
 		atomic_dec(&chip->wakeup_path);
 
 	return 0;
+}
+
+/*
+ * The chip only interrupts on input changes: scan for levels already active.
+ * Left to resume while the expander's own IRQ is disabled.
+ */
+static void pca953x_irq_level_recheck(struct pca953x_chip *chip)
+	__must_hold(&chip->irq_lock)
+{
+	if (!chip->irq_level_recheck ||
+	    irqd_irq_disabled(irq_get_irq_data(chip->client->irq)))
+		return;
+
+	chip->irq_level_recheck = false;
+	irq_wake_thread(chip->client->irq, chip);
 }
 
 static void pca953x_irq_bus_lock(struct irq_data *d)
@@ -899,6 +930,8 @@ static void pca953x_irq_bus_sync_unlock(struct irq_data *d)
 		pca953x_gpio_direction_input_unlocked(&chip->gpio_chip, level);
 
 out:
+	pca953x_irq_level_recheck(chip);
+
 	mutex_unlock(&chip->irq_lock);
 }
 
@@ -918,6 +951,10 @@ static int pca953x_irq_set_type(struct irq_data *d, unsigned int type)
 	assign_bit(hwirq, chip->irq_trig_raise, type & IRQ_TYPE_EDGE_RISING);
 	assign_bit(hwirq, chip->irq_trig_level_low, type & IRQ_TYPE_LEVEL_LOW);
 	assign_bit(hwirq, chip->irq_trig_level_high, type & IRQ_TYPE_LEVEL_HIGH);
+
+	/* A disabled line is re-checked on enable */
+	if ((type & IRQ_TYPE_LEVEL_MASK) && !irqd_irq_disabled(d))
+		chip->irq_level_recheck = true;
 
 	return 0;
 }
@@ -946,6 +983,7 @@ static void pca953x_irq_print_chip(struct irq_data *data, struct seq_file *p)
 static const struct irq_chip pca953x_irq_chip = {
 	.irq_mask		= pca953x_irq_mask,
 	.irq_unmask		= pca953x_irq_unmask,
+	.irq_enable		= pca953x_irq_enable,
 	.irq_set_wake		= pca953x_irq_set_wake,
 	.irq_bus_lock		= pca953x_irq_bus_lock,
 	.irq_bus_sync_unlock	= pca953x_irq_bus_sync_unlock,
@@ -1035,15 +1073,24 @@ static irqreturn_t pca953x_irq_handler(int irq, void *devid)
 	struct pca953x_chip *chip = devid;
 	struct gpio_chip *gc = &chip->gpio_chip;
 	DECLARE_BITMAP(pending, MAX_LINE);
+	DECLARE_BITMAP(active, MAX_LINE);
+	bool handled = false;
 	int level;
 	bool ret;
 
-	bitmap_zero(pending, MAX_LINE);
+	/*
+	 * The chip only interrupts on input changes: rescan while handled
+	 * levels stay active and enabled. Stop once the expander's own IRQ is
+	 * disabled, as disable_irq() waits for this handler.
+	 */
+	do {
+		bitmap_zero(active, MAX_LINE);
+		bitmap_zero(pending, MAX_LINE);
 
-	scoped_guard(mutex, &chip->i2c_lock)
-		ret = pca953x_irq_pending(chip, pending);
-	if (ret) {
-		ret = 0;
+		scoped_guard(mutex, &chip->i2c_lock)
+			ret = pca953x_irq_pending(chip, pending);
+		if (!ret)
+			break;
 
 		for_each_set_bit(level, pending, gc->ngpio) {
 			int nested_irq = irq_find_mapping(gc->irq.domain, level);
@@ -1054,11 +1101,23 @@ static irqreturn_t pca953x_irq_handler(int irq, void *devid)
 			}
 
 			handle_nested_irq(nested_irq);
-			ret = 1;
+			handled = true;
+
+			if ((test_bit(level, chip->irq_trig_level_low) ||
+			     test_bit(level, chip->irq_trig_level_high)) &&
+			    !irqd_irq_disabled(irq_get_irq_data(nested_irq)))
+				__set_bit(level, active);
 		}
+	} while (!bitmap_empty(active, gc->ngpio) &&
+		 !irqd_irq_disabled(irq_get_irq_data(irq)));
+
+	/* Stopped for suspend: re-check on resume, or wake up for them */
+	if (!bitmap_empty(active, gc->ngpio)) {
+		bitmap_copy(chip->irq_level_active, active, gc->ngpio);
+		chip->irq_level_recheck = true;
 	}
 
-	return IRQ_RETVAL(ret);
+	return IRQ_RETVAL(handled);
 }
 
 static int pca953x_irq_setup(struct pca953x_chip *chip, int irq_base)
@@ -1402,6 +1461,16 @@ static int pca953x_restore_context(struct pca953x_chip *chip)
 	if (ret && chip->client->irq > 0)
 		disable_irq(chip->client->irq);
 
+#ifdef CONFIG_GPIO_PCA953X_IRQ
+	bitmap_zero(chip->irq_level_active, MAX_LINE);
+
+	/* Lines enabled or left active over suspend; set by the irqchip only */
+	if (!ret && chip->irq_level_recheck) {
+		scoped_guard(mutex, &chip->irq_lock)
+			pca953x_irq_level_recheck(chip);
+	}
+#endif
+
 	return ret;
 }
 
@@ -1450,7 +1519,30 @@ static int pca953x_resume(struct device *dev)
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(pca953x_pm_ops, pca953x_suspend, pca953x_resume);
+static int pca953x_suspend_noirq(struct device *dev)
+{
+#ifdef CONFIG_GPIO_PCA953X_IRQ
+	struct pca953x_chip *chip = dev_get_drvdata(dev);
+	struct gpio_chip *gc = &chip->gpio_chip;
+	int level;
+
+	/* An active level raises no new interrupt: wake up for it right away */
+	for_each_set_bit(level, chip->irq_level_active, gc->ngpio) {
+		int irq = irq_find_mapping(gc->irq.domain, level);
+
+		if (irq > 0 && irqd_is_wakeup_set(irq_get_irq_data(irq))) {
+			pm_system_wakeup();
+			break;
+		}
+	}
+#endif
+	return 0;
+}
+
+static const struct dev_pm_ops pca953x_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pca953x_suspend, pca953x_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(pca953x_suspend_noirq, NULL)
+};
 
 /* convenience to stop overlong match-table lines */
 #define OF_653X(__nrgpio, __int) ((void *)(__nrgpio | PCAL653X_TYPE | __int))
