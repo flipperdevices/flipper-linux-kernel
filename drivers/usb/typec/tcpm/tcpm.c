@@ -2548,6 +2548,32 @@ static int tcpm_handle_discover_mode(struct tcpm_port *port, u32 *response,
 	return 0;
 }
 
+/*
+ * The cable plug fails a discovery request: carry on with the port partner
+ * alone. Return the length of the request to send next on SOP, if any.
+ */
+static int tcpm_cable_discovery_failed(struct tcpm_port *port, int cmd,
+				       u32 *request)
+{
+	switch (cmd) {
+	/* Resume discovery on SOP only */
+	case CMD_DISCOVER_IDENT:
+		request[0] = VDO(USB_SID_PD, 1,
+				 typec_get_negotiated_svdm_version(port->typec_port),
+				 CMD_DISCOVER_SVID);
+		tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_CABLE_IDENT);
+		return 1;
+	/* Proceed with the Alt Mode discovery process on SOP */
+	case CMD_DISCOVER_SVID:
+	case CMD_DISCOVER_MODES:
+		tcpm_register_partner_altmodes(port);
+		tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
+		return 0;
+	default:
+		return 0;
+	}
+}
+
 static int tcpm_pd_svdm(struct tcpm_port *port, struct typec_altmode *adev,
 			const u32 *p, int cnt, u32 *response,
 			enum adev_actions *adev_action,
@@ -2866,6 +2892,13 @@ static int tcpm_pd_svdm(struct tcpm_port *port, struct typec_altmode *adev,
 		 */
 		case CMD_DISCOVER_IDENT:
 		case CMD_DISCOVER_SVID:
+			/* It might, though: then carry on with the partner */
+			if (rx_sop_type == TCPC_TX_SOP_PRIME) {
+				*response_tx_sop_type = TCPC_TX_SOP;
+				rlen = tcpm_cable_discovery_failed(port, cmd,
+								   response);
+				break;
+			}
 			tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
 			break;
 		case VDO_CMD_VENDOR(0) ... VDO_CMD_VENDOR(15):
@@ -3167,6 +3200,21 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 		tcpm_ams_finish(port);
 		break;
 	case VDM_STATE_BUSY:
+		/* No answer from the cable plug to discovery after the contract */
+		if (port->vdm_sop_type == TCPC_TX_SOP_PRIME &&
+		    port->explicit_contract) {
+			int cmd = port->ams == DISCOVER_IDENTITY ? CMD_DISCOVER_IDENT :
+				  port->ams == DISCOVER_SVIDS ? CMD_DISCOVER_SVID :
+				  port->ams == DISCOVER_MODES ? CMD_DISCOVER_MODES : 0;
+
+			port->vdm_state = VDM_STATE_ERR_TMOUT;
+			if (port->ams != NONE_AMS)
+				tcpm_ams_finish(port);
+			if (tcpm_cable_discovery_failed(port, cmd, response))
+				tcpm_queue_vdm(port, response[0], &response[1],
+					       0, TCPC_TX_SOP);
+			break;
+		}
 		port->vdm_state = VDM_STATE_ERR_TMOUT;
 		tcpm_vdm_req_done(port);
 		if (port->ams != NONE_AMS)
@@ -3203,35 +3251,10 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 			if (port->vdm_sop_type == TCPC_TX_SOP)
 				break;
 			/* Handle SOP' Transmission Errors */
-			switch (PD_VDO_CMD(vdo_hdr)) {
-			/*
-			 * If Discover Identity fails on SOP', then resume
-			 * discovery process on SOP only.
-			 */
-			case CMD_DISCOVER_IDENT:
-				response[0] = VDO(USB_SID_PD, 1,
-						  typec_get_negotiated_svdm_version(
-									port->typec_port),
-						  CMD_DISCOVER_SVID);
-				tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_CABLE_IDENT);
+			if (tcpm_cable_discovery_failed(port, PD_VDO_CMD(vdo_hdr),
+							response))
 				tcpm_queue_vdm(port, response[0], &response[1],
 					       0, TCPC_TX_SOP);
-				break;
-			/*
-			 * If Discover SVIDs or Discover Modes fail, then
-			 * proceed with Alt Mode discovery process on SOP.
-			 */
-			case CMD_DISCOVER_SVID:
-				tcpm_register_partner_altmodes(port);
-				tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
-				break;
-			case CMD_DISCOVER_MODES:
-				tcpm_register_partner_altmodes(port);
-				tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
-				break;
-			default:
-				break;
-			}
 		}
 		break;
 	case VDM_STATE_SEND_MESSAGE:
