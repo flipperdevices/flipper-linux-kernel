@@ -2084,6 +2084,7 @@ static const struct rockchip_usb2phy_cfg rk3576_phy_cfgs[] = {
 			.rdm_pdwn_en	= { 0x0010, 14, 14, 0, 1 },
 			.vdm_src_en	= { 0x0010, 7, 6, 0, 3 },
 			.vdp_src_en	= { 0x0010, 7, 6, 0, 3 },
+			.opmode		= { 0x0000, 8, 0, 0x057, 0 },
 		},
 	},
 	{
@@ -2121,6 +2122,7 @@ static const struct rockchip_usb2phy_cfg rk3576_phy_cfgs[] = {
 			.rdm_pdwn_en	= { 0x2010, 14, 14, 0, 1 },
 			.vdm_src_en	= { 0x2010, 7, 6, 0, 3 },
 			.vdp_src_en	= { 0x2010, 7, 6, 0, 3 },
+			.opmode		= { 0x2000, 8, 0, 0x057, 0 },
 		},
 	},
 	{ /* sentinel */ }
