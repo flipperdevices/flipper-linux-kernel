@@ -116,6 +116,9 @@ struct rockchip_chg_det_reg {
 /**
  * struct rockchip_usb2phy_port_cfg - usb-phy port configuration.
  * @phy_sus: phy suspend register.
+ * @phy_sus_nondrv: phy suspend register while the port is held in
+ *		    non-driving mode, which keeps the data lines released
+ *		    whether the phy is suspended or not.
  * @svbus: soft vbus valid register, driving vbusvalid and bvalid from
  *	   software instead of the VBUSDET input.
  * @bvalid_det_en: vbus valid rise detection enable register.
@@ -144,6 +147,7 @@ struct rockchip_chg_det_reg {
  */
 struct rockchip_usb2phy_port_cfg {
 	struct usb2phy_reg	phy_sus;
+	struct usb2phy_reg	phy_sus_nondrv;
 	struct usb2phy_reg	svbus;
 	struct usb2phy_reg	bvalid_det_en;
 	struct usb2phy_reg	bvalid_det_st;
@@ -217,6 +221,13 @@ struct rockchip_usb2phy_cfg {
  * @psy_desc: description of @psy.
  * @psy_nb: power supply notifier, to register @psy once the supplier exists.
  * @psy_work: work registering @psy and following the vbus state.
+ * @host_mode: the controller runs this port as a host.
+ * @nondrv_hold: keep the port in non-driving mode, so that the controller
+ *		 cannot pull D+ up.
+ * @utmi_suspended: the phy is suspended through the soft UTMI controls.
+ * @utmi_lock: serializes @nondrv_hold and @utmi_suspended with their
+ *	       register writes.
+ * @cable: extcon charger cable reported for the attached partner.
  */
 struct rockchip_usb2phy_port {
 	struct phy	*phy;
@@ -242,6 +253,11 @@ struct rockchip_usb2phy_port {
 	struct power_supply_desc psy_desc;
 	struct notifier_block	psy_nb;
 	struct work_struct	psy_work;
+	bool			host_mode;
+	bool			nondrv_hold;
+	bool			utmi_suspended;
+	struct mutex		utmi_lock;
+	unsigned int		cable;
 };
 
 /**
@@ -339,11 +355,47 @@ rockchip_usb2phy_clk480m_clkout_ctl(struct clk_hw *hw, struct regmap **base,
 	}
 }
 
+static void rockchip_usb2phy_write_utmi(struct rockchip_usb2phy *rphy,
+					struct rockchip_usb2phy_port *rport)
+{
+	const struct usb2phy_reg *reg = rport->nondrv_hold ?
+					&rport->port_cfg->phy_sus_nondrv :
+					&rport->port_cfg->phy_sus;
+
+	lockdep_assert_held(&rport->utmi_lock);
+	property_enable(rphy->grf, reg, rport->utmi_suspended);
+}
+
+/*
+ * Keep the controller from pulling D+ up, or let it again. While the phy is
+ * suspended, only note it: resuming programs the soft UTMI controls anyway.
+ */
+static void rockchip_usb2phy_hold_nondrv(struct rockchip_usb2phy *rphy,
+					 struct rockchip_usb2phy_port *rport,
+					 bool hold)
+{
+	guard(mutex)(&rport->utmi_lock);
+
+	if (rport->nondrv_hold == hold)
+		return;
+
+	rport->nondrv_hold = hold;
+	if (!rport->utmi_suspended)
+		rockchip_usb2phy_write_utmi(rphy, rport);
+}
+
 static void rockchip_usb2phy_set_suspend(struct rockchip_usb2phy *rphy,
 					 struct rockchip_usb2phy_port *rport,
 					 bool do_suspend)
 {
-	property_enable(rphy->grf, &rport->port_cfg->phy_sus, do_suspend);
+	if (rport->vbus_from_psy) {
+		scoped_guard(mutex, &rport->utmi_lock) {
+			rport->utmi_suspended = do_suspend;
+			rockchip_usb2phy_write_utmi(rphy, rport);
+		}
+	} else {
+		property_enable(rphy->grf, &rport->port_cfg->phy_sus, do_suspend);
+	}
 
 	if (!do_suspend) {
 		/*
@@ -526,9 +578,8 @@ static int rockchip_usb2phy_init(struct phy *phy)
 
 	if (rport->port_id == USB2PHY_PORT_OTG) {
 		if (rport->vbus_from_psy) {
-			/* Drive vbusvalid and bvalid from the supplier's state */
-			property_enable(rphy->grf, &rport->port_cfg->svbus,
-					rport->vbus_attached);
+			/* Program vbusvalid and bvalid for the supplier's state */
+			schedule_work(&rport->psy_work);
 		} else if (rport->mode != USB_DR_MODE_HOST &&
 			   rport->mode != USB_DR_MODE_UNKNOWN) {
 			/* clear bvalid status and enable bvalid detect irq */
@@ -622,11 +673,28 @@ static int rockchip_usb2phy_exit(struct phy *phy)
 	return 0;
 }
 
+static int rockchip_usb2phy_set_mode(struct phy *phy, enum phy_mode mode,
+				     int submode)
+{
+	struct rockchip_usb2phy_port *rport = phy_get_drvdata(phy);
+	bool host = mode >= PHY_MODE_USB_HOST && mode <= PHY_MODE_USB_HOST_SS;
+
+	if (!rport->vbus_from_psy)
+		return 0;
+
+	/* A host must drive the bus, a device waits for charger detection */
+	WRITE_ONCE(rport->host_mode, host);
+	schedule_work(&rport->psy_work);
+
+	return 0;
+}
+
 static const struct phy_ops rockchip_usb2phy_ops = {
 	.init		= rockchip_usb2phy_init,
 	.exit		= rockchip_usb2phy_exit,
 	.power_on	= rockchip_usb2phy_power_on,
 	.power_off	= rockchip_usb2phy_power_off,
+	.set_mode	= rockchip_usb2phy_set_mode,
 	.owner		= THIS_MODULE,
 };
 
@@ -797,11 +865,15 @@ static void rockchip_chg_detect_work(struct work_struct *work)
 		rphy->chg_state);
 	switch (rphy->chg_state) {
 	case USB_CHG_STATE_UNDEFINED:
-		if (!rport->suspended && !vbus_attach)
-			rockchip_usb2phy_power_off(rport->phy);
-		/* put the controller in non-driving mode */
-		if (!vbus_attach)
-			property_enable(rphy->grf, &rphy->phy_cfg->chg_det.opmode, false);
+		/* With vbus from a power supply, the port is held non-driving */
+		if (!rport->vbus_from_psy) {
+			if (!rport->suspended && !vbus_attach)
+				rockchip_usb2phy_power_off(rport->phy);
+			/* put the controller in non-driving mode */
+			if (!vbus_attach)
+				property_enable(rphy->grf,
+						&rphy->phy_cfg->chg_det.opmode, false);
+		}
 		/* Start DCD processing stage 1 */
 		rockchip_chg_enable_dcd(rphy, true);
 		rphy->chg_state = USB_CHG_STATE_WAIT_FOR_DCD;
@@ -863,12 +935,16 @@ static void rockchip_chg_detect_work(struct work_struct *work)
 		rphy->chg_state = USB_CHG_STATE_DETECTED;
 		fallthrough;
 	case USB_CHG_STATE_DETECTED:
+		dev_dbg(&rport->phy->dev, "charger = %s\n",
+			chg_to_string(rphy->chg_type));
+		if (rport->vbus_from_psy) {
+			schedule_work(&rport->psy_work);
+			return;
+		}
 		/* put the controller in normal mode */
 		if (!vbus_attach)
 			property_enable(rphy->grf, &rphy->phy_cfg->chg_det.opmode, true);
 		rockchip_usb2phy_otg_sm_work(&rport->otg_sm_work.work);
-		dev_dbg(&rport->phy->dev, "charger = %s\n",
-			 chg_to_string(rphy->chg_type));
 		return;
 	default:
 		return;
@@ -1259,24 +1335,108 @@ static const enum power_supply_property rockchip_usb2phy_psy_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 };
 
+/* USB BC1.2 charging ports, CDP and DCP alike, supply up to 1.5A */
+#define CHG_BC12_CURRENT_UA	1500000
+
 static int rockchip_usb2phy_psy_get_property(struct power_supply *psy,
 					     enum power_supply_property psp,
 					     union power_supply_propval *val)
 {
+	struct rockchip_usb2phy_port *rport = power_supply_get_drvdata(psy);
+	unsigned int cable = READ_ONCE(rport->cable);
+	union power_supply_propval type;
+
 	/* The supplier knows what the partner offers on VBUS */
-	if (!power_supply_get_property_from_supplier(psy, psp, val))
+	if (power_supply_get_property_from_supplier(psy, psp, val)) {
+		switch (psp) {
+		case POWER_SUPPLY_PROP_ONLINE:
+			val->intval = 0;
+			return 0;
+		case POWER_SUPPLY_PROP_USB_TYPE:
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			return 0;
+		default:
+			return -ENODATA;
+		}
+	}
+
+	if (cable == EXTCON_NONE ||
+	    (psp != POWER_SUPPLY_PROP_USB_TYPE &&
+	     psp != POWER_SUPPLY_PROP_CURRENT_MAX))
 		return 0;
 
-	switch (psp) {
-	case POWER_SUPPLY_PROP_ONLINE:
-		val->intval = 0;
+	/*
+	 * Charger detection only tells more about a plain USB Type-C source,
+	 * not about one that offers power through USB Power Delivery.
+	 */
+	if (psp == POWER_SUPPLY_PROP_USB_TYPE)
+		type = *val;
+	else if (power_supply_get_property_from_supplier(psy, POWER_SUPPLY_PROP_USB_TYPE,
+							 &type))
 		return 0;
-	case POWER_SUPPLY_PROP_USB_TYPE:
-		val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+
+	if (type.intval != POWER_SUPPLY_USB_TYPE_C)
 		return 0;
-	default:
-		return -ENODATA;
+
+	if (psp == POWER_SUPPLY_PROP_USB_TYPE) {
+		switch (cable) {
+		case EXTCON_CHG_USB_SDP:
+			val->intval = POWER_SUPPLY_USB_TYPE_SDP;
+			break;
+		case EXTCON_CHG_USB_CDP:
+			val->intval = POWER_SUPPLY_USB_TYPE_CDP;
+			break;
+		case EXTCON_CHG_USB_DCP:
+			val->intval = POWER_SUPPLY_USB_TYPE_DCP;
+			break;
+		}
+	} else if (!val->intval && cable != EXTCON_CHG_USB_SDP) {
+		/* USB Type-C allows BC1.2 at the default Type-C current */
+		val->intval = CHG_BC12_CURRENT_UA;
 	}
+
+	return 0;
+}
+
+/* Stop charger detection and forget its result */
+static void rockchip_usb2phy_chg_reset(struct rockchip_usb2phy *rphy,
+				       struct rockchip_usb2phy_port *rport)
+{
+	cancel_delayed_work_sync(&rport->chg_work);
+	rockchip_chg_enable_dcd(rphy, false);
+	rockchip_chg_enable_primary_det(rphy, false);
+	rockchip_chg_enable_secondary_det(rphy, false);
+	rphy->chg_state = USB_CHG_STATE_UNDEFINED;
+	rphy->chg_type = POWER_SUPPLY_TYPE_UNKNOWN;
+}
+
+/* Report the charger found through extcon, and tell if it changed */
+static bool rockchip_usb2phy_set_cable(struct rockchip_usb2phy *rphy,
+				       struct rockchip_usb2phy_port *rport,
+				       unsigned int cable)
+{
+	unsigned int old = rport->cable;
+
+	if (cable == old)
+		return false;
+
+	WRITE_ONCE(rport->cable, cable);
+
+	if (IS_ERR(rphy->edev))
+		return true;
+
+	if (old != EXTCON_NONE) {
+		extcon_set_state_sync(rphy->edev, old, false);
+		if (old == EXTCON_CHG_USB_SDP)
+			extcon_set_state_sync(rphy->edev, EXTCON_USB, false);
+	}
+	if (cable != EXTCON_NONE) {
+		extcon_set_state_sync(rphy->edev, cable, true);
+		if (cable == EXTCON_CHG_USB_SDP)
+			extcon_set_state_sync(rphy->edev, EXTCON_USB, true);
+	}
+
+	return true;
 }
 
 static void rockchip_usb2phy_psy_changed(struct power_supply *psy)
@@ -1296,30 +1456,79 @@ static void rockchip_usb2phy_psy_work(struct work_struct *work)
 		.fwnode = dev_fwnode(&rport->phy->dev),
 		.drv_data = rport,
 	};
+	unsigned int cable = EXTCON_NONE;
+	bool vbus, host, hold, data;
+	bool changed = false;
 	struct power_supply *psy;
-	bool vbus;
 
 	if (!rport->psy) {
 		psy = power_supply_register(rphy->dev, &rport->psy_desc, &cfg);
-		if (IS_ERR(psy)) {
-			/* Try again once the supplier registers */
-			if (PTR_ERR(psy) != -EPROBE_DEFER)
-				dev_err(rphy->dev, "failed to register power supply: %pe\n",
-					psy);
-			return;
-		}
-		rport->psy = psy;
+		if (!IS_ERR(psy))
+			rport->psy = psy;
+		/* Otherwise try again once the supplier registers */
+		else if (PTR_ERR(psy) != -EPROBE_DEFER)
+			dev_err(rphy->dev, "failed to register power supply: %pe\n",
+				psy);
 	}
 
-	vbus = power_supply_am_i_supplied(rport->psy) > 0;
+	vbus = rport->psy && power_supply_am_i_supplied(rport->psy) > 0;
+	host = READ_ONCE(rport->host_mode);
 
 	mutex_lock(&rport->mutex);
+
 	if (vbus != rport->vbus_attached) {
 		rport->vbus_attached = vbus;
-		property_enable(rphy->grf, &rport->port_cfg->svbus, vbus);
 		dev_dbg(&rport->phy->dev, "vbus %s\n", str_on_off(vbus));
+		/* A new partner needs detecting anew */
+		rockchip_usb2phy_chg_reset(rphy, rport);
+		changed = true;
 	}
+
+	if (host) {
+		/* A host drives the bus itself and sources VBUS, if any */
+		rockchip_usb2phy_hold_nondrv(rphy, rport, false);
+		goto out;
+	}
+
+	/*
+	 * Keep the controller off D+ until charger detection finds a port
+	 * that talks USB. A dedicated charging port shorts D+ and D- together,
+	 * so a pull-up would raise both into an SE1 state that the controller
+	 * keeps flagging as errors.
+	 */
+	data = false;
+	if (vbus && rphy->chg_state == USB_CHG_STATE_UNDEFINED) {
+		schedule_delayed_work(&rport->chg_work, 0);
+	} else if (vbus && rphy->chg_state == USB_CHG_STATE_DETECTED) {
+		switch (rphy->chg_type) {
+		case POWER_SUPPLY_TYPE_USB:
+			cable = EXTCON_CHG_USB_SDP;
+			data = true;
+			break;
+		case POWER_SUPPLY_TYPE_USB_CDP:
+			cable = EXTCON_CHG_USB_CDP;
+			data = true;
+			break;
+		default:
+			cable = EXTCON_CHG_USB_DCP;
+			break;
+		}
+	}
+
+	hold = !data;
+	/* End the session before holding D+, start it after letting go */
+	if (hold)
+		property_enable(rphy->grf, &rport->port_cfg->svbus, false);
+	rockchip_usb2phy_hold_nondrv(rphy, rport, hold);
+	if (!hold)
+		property_enable(rphy->grf, &rport->port_cfg->svbus, true);
+
+out:
+	changed |= rockchip_usb2phy_set_cable(rphy, rport, cable);
 	mutex_unlock(&rport->mutex);
+
+	if (changed && rport->psy)
+		power_supply_changed(rport->psy);
 }
 
 static int rockchip_usb2phy_psy_notify(struct notifier_block *nb,
@@ -1340,7 +1549,9 @@ static void rockchip_usb2phy_psy_cleanup(void *data)
 	struct rockchip_usb2phy_port *rport = data;
 
 	power_supply_unreg_notifier(&rport->psy_nb);
-	cancel_work_sync(&rport->psy_work);
+	/* Each of these may queue the other */
+	disable_work_sync(&rport->psy_work);
+	disable_delayed_work_sync(&rport->chg_work);
 	if (rport->psy)
 		power_supply_unregister(rport->psy);
 	fwnode_handle_put(rport->supplier);
@@ -1369,13 +1580,17 @@ static int rockchip_usb2phy_psy_init(struct rockchip_usb2phy *rphy,
 	if (IS_ERR(supplier))
 		return 0;
 
-	if (!rport->port_cfg->svbus.enable) {
-		dev_warn(rphy->dev, "no soft vbus control, ignoring power-supplies\n");
+	if (!rport->port_cfg->svbus.enable ||
+	    !rport->port_cfg->phy_sus_nondrv.enable) {
+		dev_warn(rphy->dev, "no soft vbus or UTMI control, ignoring power-supplies\n");
 		fwnode_handle_put(supplier);
 		return 0;
 	}
 
 	rport->supplier = supplier;
+	mutex_init(&rport->utmi_lock);
+	rport->utmi_suspended = true;
+	rport->cable = EXTCON_NONE;
 	rport->psy_desc.name = devm_kasprintf(rphy->dev, GFP_KERNEL, "%s-otg",
 					      dev_name(rphy->dev));
 	if (!rport->psy_desc.name) {
@@ -1384,6 +1599,9 @@ static int rockchip_usb2phy_psy_init(struct rockchip_usb2phy *rphy,
 	}
 	rport->psy_desc.type = POWER_SUPPLY_TYPE_USB;
 	rport->psy_desc.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+				    BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+				    BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+				    BIT(POWER_SUPPLY_USB_TYPE_DCP) |
 				    BIT(POWER_SUPPLY_USB_TYPE_C) |
 				    BIT(POWER_SUPPLY_USB_TYPE_PD) |
 				    BIT(POWER_SUPPLY_USB_TYPE_PD_PPS) |
@@ -1408,6 +1626,8 @@ static int rockchip_usb2phy_psy_init(struct rockchip_usb2phy *rphy,
 		return ret;
 
 	rport->vbus_from_psy = true;
+	/* No pull-up until charger detection finds a data port */
+	rockchip_usb2phy_hold_nondrv(rphy, rport, true);
 	schedule_work(&rport->psy_work);
 
 	return 0;
@@ -2261,6 +2481,7 @@ static const struct rockchip_usb2phy_cfg rk3576_phy_cfgs[] = {
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {
 				.phy_sus	= { 0x0000, 8, 0, 0, 0x1d1 },
+				.phy_sus_nondrv	= { 0x0000, 8, 0, 0x057, 0x1d5 },
 				.svbus		= { 0x0000, 15, 14, 1, 3 },
 				.bvalid_det_en	= { 0x00c0, 1, 1, 0, 1 },
 				.bvalid_det_st	= { 0x00c4, 1, 1, 0, 1 },
@@ -2300,6 +2521,7 @@ static const struct rockchip_usb2phy_cfg rk3576_phy_cfgs[] = {
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {
 				.phy_sus	= { 0x2000, 8, 0, 0, 0x1d1 },
+				.phy_sus_nondrv	= { 0x2000, 8, 0, 0x057, 0x1d5 },
 				.svbus		= { 0x2000, 15, 14, 1, 3 },
 				.bvalid_det_en	= { 0x20c0, 1, 1, 0, 1 },
 				.bvalid_det_st	= { 0x20c4, 1, 1, 0, 1 },
