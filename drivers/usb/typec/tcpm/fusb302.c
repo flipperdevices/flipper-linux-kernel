@@ -6,6 +6,7 @@
  */
 
 #include <drm/bridge/aux-bridge.h>
+#include <linux/crc32.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -28,6 +29,7 @@
 #include <linux/string.h>
 #include <linux/string_choices.h>
 #include <linux/types.h>
+#include <linux/unaligned.h>
 #include <linux/usb.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/tcpm.h>
@@ -95,6 +97,11 @@ static const u8 rd_mda_value[] = {
 #define LOG_BUFFER_ENTRIES	1024
 #define LOG_BUFFER_ENTRY_SIZE	128
 
+/* An SOP* token, the header, up to seven data objects and the CRC */
+#define FUSB302_RX_MSG_MAX	(1 + 2 + PD_MAX_PAYLOAD * 4 + 4)
+/* The size of the RX FIFO */
+#define FUSB302_RX_FIFO_LEN	80
+
 struct fusb302_chip {
 	struct device *dev;
 	struct i2c_client *i2c_client;
@@ -141,6 +148,17 @@ struct fusb302_chip {
 	bool vbus_on;
 	bool charge_on;
 	bool pd_rx_on;
+	/*
+	 * Bytes read from the RX FIFO but not handled yet: the start of a
+	 * message to read on, or bytes to find the next message in
+	 */
+	u8 rx_buf[FUSB302_RX_MSG_MAX];
+	u8 rx_len;
+	/*
+	 * The next message may not be at the start of the buffer.
+	 * Look for its start first before processing.
+	 */
+	bool rx_resync;
 	bool vbus_present;
 	bool vbus_vsafe0v;
 	enum typec_cc_polarity cc_polarity;
@@ -1136,6 +1154,17 @@ static int fusb302_pd_rx_flush(struct fusb302_chip *chip)
 				    FUSB_REG_CONTROL1_RX_FLUSH);
 }
 
+/*
+ * Forget whatever was read from the RX FIFO but not handled yet. After a flush
+ * or a reset, the FIFO may go on with the rest of a packet cut short, so look
+ * for the next message then, rather than read on from the first byte.
+ */
+static void fusb302_pd_rx_reset(struct fusb302_chip *chip, bool cut_short)
+{
+	chip->rx_len = 0;
+	chip->rx_resync = cut_short;
+}
+
 static int fusb302_pd_set_auto_goodcrc(struct fusb302_chip *chip, bool on)
 {
 	if (on)
@@ -1190,6 +1219,7 @@ static int tcpm_set_pd_rx(struct tcpc_dev *dev, bool on)
 		fusb302_log(chip, "cannot flush pd rx buffer, ret=%d", ret);
 		goto done;
 	}
+	fusb302_pd_rx_reset(chip, true);
 	ret = fusb302_pd_tx_flush(chip);
 	if (ret < 0) {
 		fusb302_log(chip, "cannot flush pd tx buffer, ret=%d", ret);
@@ -1799,43 +1829,168 @@ static int fusb302_handle_togdone(struct fusb302_chip *chip)
 
 static int fusb302_pd_reset(struct fusb302_chip *chip)
 {
+	/* What was read of a message before the reset is of no use after it */
+	fusb302_pd_rx_reset(chip, true);
+
 	return fusb302_i2c_set_bits(chip, FUSB_REG_RESET,
 				    FUSB_REG_RESET_PD_RESET);
 }
 
-static int fusb302_pd_read_message(struct fusb302_chip *chip,
-				   struct pd_message *msg)
+static void fusb302_pd_rx_drop(struct fusb302_chip *chip, int n)
 {
-	int ret = 0;
-	u8 token;
-	u8 crc[4];
-	int len;
+	chip->rx_len -= n;
+	memmove(chip->rx_buf, chip->rx_buf + n, chip->rx_len);
+}
 
-	/* first SOP token */
-	ret = fusb302_i2c_read(chip, FUSB_REG_FIFOS, &token);
-	if (ret < 0)
-		return ret;
-	ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, 2,
-				     (u8 *)&msg->header);
-	if (ret < 0)
-		return ret;
-	len = pd_header_cnt_le(msg->header) * 4;
-	/* add 4 to length to include the CRC */
-	if (len > PD_MAX_PAYLOAD * 4) {
-		fusb302_log(chip, "PD message too long %d", len);
-		return -EINVAL;
+static bool fusb302_pd_rx_is_token(u8 byte)
+{
+	byte &= FUSB302_RX_TKN_MASK;
+
+	return byte == FUSB302_RX_TKN_SOP || byte == FUSB302_RX_TKN_SOP1;
+}
+
+/* FIFO bytes taken by the message whose token is at rx_buf[off] */
+static int fusb302_pd_rx_msg_len(struct fusb302_chip *chip, int off)
+{
+	u16 header = get_unaligned_le16(chip->rx_buf + off + 1);
+
+	return 1 + 2 + pd_header_cnt(header) * 4 + 4;
+}
+
+/* The chip keeps the CRC it received after the header and data objects */
+static bool fusb302_pd_rx_crc_ok(struct fusb302_chip *chip, int off, int len)
+{
+	return ~crc32_le(~0U, chip->rx_buf + off + 1, len - 5) ==
+	       get_unaligned_le32(chip->rx_buf + off + len - 4);
+}
+
+/*
+ * Return the offset of the first message past the start of rx_buf that it
+ * holds in full, with its CRC checking out, or 0 if there is none
+ */
+static int fusb302_pd_rx_find(struct fusb302_chip *chip)
+{
+	int off, len;
+
+	for (off = 1; off + 3 <= chip->rx_len; off++) {
+		if (!fusb302_pd_rx_is_token(chip->rx_buf[off]))
+			continue;
+		len = fusb302_pd_rx_msg_len(chip, off);
+		if (off + len <= chip->rx_len &&
+		    fusb302_pd_rx_crc_ok(chip, off, len))
+			return off;
 	}
-	if (len > 0) {
-		ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, len,
-					     (u8 *)msg->payload);
+
+	return 0;
+}
+
+/*
+ * Read up to n more bytes into rx_buf and return how many. When the FIFO is in
+ * step, rx_buf starts with a message the chip has received in full, so read the
+ * rest in one go. Otherwise read one byte at a time while the FIFO holds data,
+ * as a dried out FIFO starts returning zeros instead of received data, and real
+ * bytes will be returned to the next read instead once the device receives them
+ */
+static int fusb302_pd_rx_read(struct fusb302_chip *chip, int n)
+{
+	u8 status1;
+	int ret;
+
+	if (chip->rx_resync) {
+		ret = fusb302_i2c_read(chip, FUSB_REG_STATUS1, &status1);
 		if (ret < 0)
 			return ret;
+		if (status1 & FUSB_REG_STATUS1_RX_EMPTY)
+			return 0;
+		n = 1;
 	}
-	/* another 4 bytes to read CRC out */
-	ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, 4, crc);
-	if (ret < 0)
+	ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, n,
+				     chip->rx_buf + chip->rx_len);
+	if (ret < 0) {
+		/* Some of it may have left the FIFO all the same */
+		chip->rx_resync = true;
 		return ret;
-	fusb302_log(chip, "PD message header: %x", msg->header);
+	}
+	chip->rx_len += n;
+
+	return n;
+}
+
+/*
+ * Read in and handle the next message in the RX FIFO. Return 1 if there was
+ * one, 0 if the FIFO ran out first, or a negative error code.
+ */
+static int fusb302_pd_read_message(struct fusb302_chip *chip)
+{
+	struct pd_message msg = {};
+	int dropped = 0;
+	int len, off, ret;
+	u8 token;
+
+	for (;;) {
+		/*
+		 * Already discarded a full FIFO's worth of junk - leave
+		 * whatever remains to another pass
+		 */
+		if (dropped >= FUSB302_RX_FIFO_LEN) {
+			ret = 0;
+			goto out;
+		}
+		/*
+		 * The chip writes each byte into the FIFO as it comes off CC,
+		 * so a flush in the middle of a packet leaves the rest of it
+		 * there with no token in front. Following bytes may look like a
+		 * valid token without being one, so only trust them if the CRC
+		 * of the resulting message checks out, too. If not, look on
+		 * from the next byte: there may be a next message that the chip
+		 * has already acknowledged, and we must not miss it.
+		 */
+		while (chip->rx_len &&
+		       !fusb302_pd_rx_is_token(chip->rx_buf[0])) {
+			chip->rx_resync = true;
+			fusb302_pd_rx_drop(chip, 1);
+			dropped++;
+		}
+		if (chip->rx_len < 3)
+			len = 3;
+		else
+			len = fusb302_pd_rx_msg_len(chip, 0);
+		if (chip->rx_len < len) {
+			ret = fusb302_pd_rx_read(chip, len - chip->rx_len);
+			if (ret < 0)
+				goto out;
+			if (ret)
+				continue;
+			/*
+			 * The FIFO ran dry, which may be due to a bogus token
+			 * claiming more bytes than will ever come. See if the
+			 * following bytes contain a complete valid message.
+			 */
+			off = fusb302_pd_rx_find(chip);
+			if (!off)
+				goto out;
+			fusb302_pd_rx_drop(chip, off);
+			dropped += off;
+			continue;
+		}
+		if (fusb302_pd_rx_crc_ok(chip, 0, len))
+			break;
+		if (!chip->rx_resync)
+			fusb302_log(chip, "PD message failed CRC check, header: %x",
+				    get_unaligned_le16(chip->rx_buf + 1));
+		chip->rx_resync = true;
+		fusb302_pd_rx_drop(chip, 1);
+		dropped++;
+	}
+
+	chip->rx_resync = false;
+	token = chip->rx_buf[0];
+	memcpy(&msg, chip->rx_buf + 1, len - 5);
+	fusb302_pd_rx_drop(chip, len);
+	len -= 7;
+	ret = 1;
+
+	fusb302_log(chip, "PD message header: %x", msg.header);
 	fusb302_log(chip, "PD message len: %d", len);
 
 	/*
@@ -1848,13 +2003,15 @@ static int fusb302_pd_read_message(struct fusb302_chip *chip,
 	 * TX_SUCCESS and GCRCSENT events out of order on occasion, so we need
 	 * to check the message type to ensure correct reporting to TCPM.
 	 */
-	if ((!len) && (pd_header_type_le(msg->header) == PD_CTRL_GOOD_CRC))
+	if (!len && pd_header_type_le(msg.header) == PD_CTRL_GOOD_CRC)
 		tcpm_pd_transmit_complete(chip->tcpm_port, TCPC_TX_SUCCESS);
 	else if ((token & FUSB302_RX_TKN_MASK) == FUSB302_RX_TKN_SOP1)
-		tcpm_pd_receive(chip->tcpm_port, msg, TCPC_TX_SOP_PRIME);
+		tcpm_pd_receive(chip->tcpm_port, &msg, TCPC_TX_SOP_PRIME);
 	else
-		tcpm_pd_receive(chip->tcpm_port, msg, TCPC_TX_SOP);
-
+		tcpm_pd_receive(chip->tcpm_port, &msg, TCPC_TX_SOP);
+out:
+	if (dropped)
+		fusb302_log(chip, "dropped %d bytes from the RX FIFO", dropped);
 	return ret;
 }
 
@@ -1927,7 +2084,6 @@ static void fusb302_irq_work(struct work_struct *work)
 	bool intr_togdone;
 	bool intr_bc_lvl;
 	bool intr_comp_chng;
-	struct pd_message pd_msg;
 
 	mutex_lock(&chip->lock);
 	/* grab a snapshot of intr flags */
@@ -2016,7 +2172,7 @@ static void fusb302_irq_work(struct work_struct *work)
 
 	if (interrupta & FUSB_REG_INTERRUPTA_TX_SUCCESS) {
 		fusb302_log(chip, "IRQ: PD tx success");
-		ret = fusb302_pd_read_message(chip, &pd_msg);
+		ret = fusb302_pd_read_message(chip);
 		if (ret < 0) {
 			fusb302_log(chip,
 				    "cannot read in PD message, ret=%d", ret);
@@ -2036,7 +2192,7 @@ static void fusb302_irq_work(struct work_struct *work)
 
 	if (interruptb & FUSB_REG_INTERRUPTB_GCRCSENT) {
 		fusb302_log(chip, "IRQ: PD sent good CRC");
-		ret = fusb302_pd_read_message(chip, &pd_msg);
+		ret = fusb302_pd_read_message(chip);
 		if (ret < 0) {
 			fusb302_log(chip,
 				    "cannot read in PD message, ret=%d", ret);

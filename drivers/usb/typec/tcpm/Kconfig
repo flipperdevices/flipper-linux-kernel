@@ -61,6 +61,7 @@ config TYPEC_FUSB302
 	depends on I2C
 	depends on EXTCON || !EXTCON
 	depends on DRM || DRM=n
+	select CRC32
 	select DRM_AUX_HPD_BRIDGE if DRM_BRIDGE && OF
 	help
 	  The Fairchild FUSB302 Type-C chip driver that works with
