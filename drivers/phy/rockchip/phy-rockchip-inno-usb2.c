@@ -21,8 +21,10 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/string_choices.h>
 #include <linux/mfd/syscon.h>
 #include <linux/usb/of.h>
 #include <linux/usb/otg.h>
@@ -114,6 +116,8 @@ struct rockchip_chg_det_reg {
 /**
  * struct rockchip_usb2phy_port_cfg - usb-phy port configuration.
  * @phy_sus: phy suspend register.
+ * @svbus: soft vbus valid register, driving vbusvalid and bvalid from
+ *	   software instead of the VBUSDET input.
  * @bvalid_det_en: vbus valid rise detection enable register.
  * @bvalid_det_st: vbus valid rise detection status register.
  * @bvalid_det_clr: vbus valid rise detection clear register.
@@ -140,6 +144,7 @@ struct rockchip_chg_det_reg {
  */
 struct rockchip_usb2phy_port_cfg {
 	struct usb2phy_reg	phy_sus;
+	struct usb2phy_reg	svbus;
 	struct usb2phy_reg	bvalid_det_en;
 	struct usb2phy_reg	bvalid_det_st;
 	struct usb2phy_reg	bvalid_det_clr;
@@ -205,6 +210,13 @@ struct rockchip_usb2phy_cfg {
  * @event_nb: hold event notification callback.
  * @state: define OTG enumeration states before device reset.
  * @mode: the dr_mode of the controller.
+ * @vbus_from_psy: take the vbus state from the power supply named in DT
+ *		   instead of the VBUSDET input.
+ * @supplier: firmware node of that power supply.
+ * @psy: power supply reporting what the partner supplies through this port.
+ * @psy_desc: description of @psy.
+ * @psy_nb: power supply notifier, to register @psy once the supplier exists.
+ * @psy_work: work registering @psy and following the vbus state.
  */
 struct rockchip_usb2phy_port {
 	struct phy	*phy;
@@ -224,6 +236,12 @@ struct rockchip_usb2phy_port {
 	struct notifier_block	event_nb;
 	enum usb_otg_state	state;
 	enum usb_dr_mode	mode;
+	bool			vbus_from_psy;
+	struct fwnode_handle	*supplier;
+	struct power_supply	*psy;
+	struct power_supply_desc psy_desc;
+	struct notifier_block	psy_nb;
+	struct work_struct	psy_work;
 };
 
 /**
@@ -507,8 +525,12 @@ static int rockchip_usb2phy_init(struct phy *phy)
 	mutex_lock(&rport->mutex);
 
 	if (rport->port_id == USB2PHY_PORT_OTG) {
-		if (rport->mode != USB_DR_MODE_HOST &&
-		    rport->mode != USB_DR_MODE_UNKNOWN) {
+		if (rport->vbus_from_psy) {
+			/* Drive vbusvalid and bvalid from the supplier's state */
+			property_enable(rphy->grf, &rport->port_cfg->svbus,
+					rport->vbus_attached);
+		} else if (rport->mode != USB_DR_MODE_HOST &&
+			   rport->mode != USB_DR_MODE_UNKNOWN) {
 			/* clear bvalid status and enable bvalid detect irq */
 			property_enable(rphy->grf, &rport->port_cfg->bvalid_det_clr, true);
 			property_enable(rphy->grf, &rport->port_cfg->bvalid_det_en, true);
@@ -1084,7 +1106,8 @@ static irqreturn_t rockchip_usb2phy_irq(int irq, void *data)
 		switch (rport->port_id) {
 		case USB2PHY_PORT_OTG:
 			if (rport->mode != USB_DR_MODE_HOST &&
-			    rport->mode != USB_DR_MODE_UNKNOWN)
+			    rport->mode != USB_DR_MODE_UNKNOWN &&
+			    !rport->vbus_from_psy)
 				ret |= rockchip_usb2phy_otg_mux_irq(irq, rport);
 			break;
 		case USB2PHY_PORT_HOST:
@@ -1225,6 +1248,179 @@ static int rockchip_otg_event(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+#if IS_ENABLED(CONFIG_POWER_SUPPLY)
+static const enum power_supply_property rockchip_usb2phy_psy_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_VOLTAGE_MIN,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+};
+
+static int rockchip_usb2phy_psy_get_property(struct power_supply *psy,
+					     enum power_supply_property psp,
+					     union power_supply_propval *val)
+{
+	/* The supplier knows what the partner offers on VBUS */
+	if (!power_supply_get_property_from_supplier(psy, psp, val))
+		return 0;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = 0;
+		return 0;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		return 0;
+	default:
+		return -ENODATA;
+	}
+}
+
+static void rockchip_usb2phy_psy_changed(struct power_supply *psy)
+{
+	struct rockchip_usb2phy_port *rport = power_supply_get_drvdata(psy);
+
+	schedule_work(&rport->psy_work);
+	power_supply_changed(psy);
+}
+
+static void rockchip_usb2phy_psy_work(struct work_struct *work)
+{
+	struct rockchip_usb2phy_port *rport =
+		container_of(work, struct rockchip_usb2phy_port, psy_work);
+	struct rockchip_usb2phy *rphy = dev_get_drvdata(rport->phy->dev.parent);
+	struct power_supply_config cfg = {
+		.fwnode = dev_fwnode(&rport->phy->dev),
+		.drv_data = rport,
+	};
+	struct power_supply *psy;
+	bool vbus;
+
+	if (!rport->psy) {
+		psy = power_supply_register(rphy->dev, &rport->psy_desc, &cfg);
+		if (IS_ERR(psy)) {
+			/* Try again once the supplier registers */
+			if (PTR_ERR(psy) != -EPROBE_DEFER)
+				dev_err(rphy->dev, "failed to register power supply: %pe\n",
+					psy);
+			return;
+		}
+		rport->psy = psy;
+	}
+
+	vbus = power_supply_am_i_supplied(rport->psy) > 0;
+
+	mutex_lock(&rport->mutex);
+	if (vbus != rport->vbus_attached) {
+		rport->vbus_attached = vbus;
+		property_enable(rphy->grf, &rport->port_cfg->svbus, vbus);
+		dev_dbg(&rport->phy->dev, "vbus %s\n", str_on_off(vbus));
+	}
+	mutex_unlock(&rport->mutex);
+}
+
+static int rockchip_usb2phy_psy_notify(struct notifier_block *nb,
+				       unsigned long event, void *data)
+{
+	struct rockchip_usb2phy_port *rport =
+		container_of(nb, struct rockchip_usb2phy_port, psy_nb);
+	struct power_supply *psy = data;
+
+	if (!rport->psy && dev_fwnode(&psy->dev) == rport->supplier)
+		schedule_work(&rport->psy_work);
+
+	return NOTIFY_DONE;
+}
+
+static void rockchip_usb2phy_psy_cleanup(void *data)
+{
+	struct rockchip_usb2phy_port *rport = data;
+
+	power_supply_unreg_notifier(&rport->psy_nb);
+	cancel_work_sync(&rport->psy_work);
+	if (rport->psy)
+		power_supply_unregister(rport->psy);
+	fwnode_handle_put(rport->supplier);
+}
+
+/*
+ * Boards with a USB Type-C connector may tie VBUSDET high, so the PHY cannot
+ * see VBUS. Take the vbus state from the power supply that knows instead,
+ * and drive vbusvalid and bvalid from software accordingly.
+ *
+ * Register a power supply of our own that the supplier supplies: its
+ * external_power_changed() reports the changes, and it lets a charger learn
+ * what the partner offers through this port. The supplier may only register
+ * after the USB controller has probed, which needs this PHY, so do not wait
+ * for it here but register once it shows up.
+ */
+static int rockchip_usb2phy_psy_init(struct rockchip_usb2phy *rphy,
+				     struct rockchip_usb2phy_port *rport,
+				     struct device_node *child_np)
+{
+	struct fwnode_handle *supplier;
+	int ret;
+
+	supplier = fwnode_find_reference(of_fwnode_handle(child_np),
+					 "power-supplies", 0);
+	if (IS_ERR(supplier))
+		return 0;
+
+	if (!rport->port_cfg->svbus.enable) {
+		dev_warn(rphy->dev, "no soft vbus control, ignoring power-supplies\n");
+		fwnode_handle_put(supplier);
+		return 0;
+	}
+
+	rport->supplier = supplier;
+	rport->psy_desc.name = devm_kasprintf(rphy->dev, GFP_KERNEL, "%s-otg",
+					      dev_name(rphy->dev));
+	if (!rport->psy_desc.name) {
+		fwnode_handle_put(supplier);
+		return -ENOMEM;
+	}
+	rport->psy_desc.type = POWER_SUPPLY_TYPE_USB;
+	rport->psy_desc.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+				    BIT(POWER_SUPPLY_USB_TYPE_C) |
+				    BIT(POWER_SUPPLY_USB_TYPE_PD) |
+				    BIT(POWER_SUPPLY_USB_TYPE_PD_PPS) |
+				    BIT(POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS) |
+				    BIT(POWER_SUPPLY_USB_TYPE_PD_SPR_AVS);
+	rport->psy_desc.properties = rockchip_usb2phy_psy_props;
+	rport->psy_desc.num_properties = ARRAY_SIZE(rockchip_usb2phy_psy_props);
+	rport->psy_desc.get_property = rockchip_usb2phy_psy_get_property;
+	rport->psy_desc.external_power_changed = rockchip_usb2phy_psy_changed;
+
+	INIT_WORK(&rport->psy_work, rockchip_usb2phy_psy_work);
+	rport->psy_nb.notifier_call = rockchip_usb2phy_psy_notify;
+	ret = power_supply_reg_notifier(&rport->psy_nb);
+	if (ret) {
+		fwnode_handle_put(supplier);
+		return ret;
+	}
+
+	ret = devm_add_action_or_reset(rphy->dev, rockchip_usb2phy_psy_cleanup,
+				       rport);
+	if (ret)
+		return ret;
+
+	rport->vbus_from_psy = true;
+	schedule_work(&rport->psy_work);
+
+	return 0;
+}
+#else
+static int rockchip_usb2phy_psy_init(struct rockchip_usb2phy *rphy,
+				     struct rockchip_usb2phy_port *rport,
+				     struct device_node *child_np)
+{
+	return 0;
+}
+#endif
+
 static int rockchip_usb2phy_otg_port_init(struct rockchip_usb2phy *rphy,
 					  struct rockchip_usb2phy_port *rport,
 					  struct device_node *child_np)
@@ -1256,11 +1452,19 @@ static int rockchip_usb2phy_otg_port_init(struct rockchip_usb2phy *rphy,
 	INIT_DELAYED_WORK(&rport->chg_work, rockchip_chg_detect_work);
 	INIT_DELAYED_WORK(&rport->otg_sm_work, rockchip_usb2phy_otg_sm_work);
 
+	ret = rockchip_usb2phy_psy_init(rphy, rport, child_np);
+	if (ret)
+		goto out;
+
 	ret = rockchip_usb2phy_port_irq_init(rphy, rport, child_np);
 	if (ret) {
 		dev_err(rphy->dev, "failed to init irq for host port\n");
 		goto out;
 	}
+
+	/* The ID and VBUSDET inputs are of no use then */
+	if (rport->vbus_from_psy)
+		goto out;
 
 	if (!IS_ERR(rphy->edev)) {
 		rport->event_nb.notifier_call = rockchip_otg_event;
@@ -2057,6 +2261,7 @@ static const struct rockchip_usb2phy_cfg rk3576_phy_cfgs[] = {
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {
 				.phy_sus	= { 0x0000, 8, 0, 0, 0x1d1 },
+				.svbus		= { 0x0000, 15, 14, 1, 3 },
 				.bvalid_det_en	= { 0x00c0, 1, 1, 0, 1 },
 				.bvalid_det_st	= { 0x00c4, 1, 1, 0, 1 },
 				.bvalid_det_clr = { 0x00c8, 1, 1, 0, 1 },
@@ -2095,6 +2300,7 @@ static const struct rockchip_usb2phy_cfg rk3576_phy_cfgs[] = {
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {
 				.phy_sus	= { 0x2000, 8, 0, 0, 0x1d1 },
+				.svbus		= { 0x2000, 15, 14, 1, 3 },
 				.bvalid_det_en	= { 0x20c0, 1, 1, 0, 1 },
 				.bvalid_det_st	= { 0x20c4, 1, 1, 0, 1 },
 				.bvalid_det_clr = { 0x20c8, 1, 1, 0, 1 },
