@@ -113,7 +113,8 @@ properties:
 
   otg-port:
     type: object
-    additionalProperties: false
+    $ref: /schemas/power/supply/power-supply.yaml#
+    unevaluatedProperties: false
 
     properties:
       "#phy-cells":
@@ -136,6 +137,16 @@ properties:
         description:
           Phandle to a regulator that provides power to VBUS.
           See ./phy-bindings.txt for details.
+
+      power-supplies:
+        maxItems: 1
+        description:
+          The power supply that reports when a partner supplies VBUS to the
+          port, such as a USB Type-C connector, for boards where the PHY's
+          VBUSDET input does not sense VBUS. Charger detection waits for VBUS
+          from this supply instead.
+
+      monitored-battery: false
 
     required:
       - "#phy-cells"
