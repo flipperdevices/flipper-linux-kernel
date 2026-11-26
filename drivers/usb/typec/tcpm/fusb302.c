@@ -115,9 +115,13 @@ struct fusb302_chip {
 	bool vbus_ilim;
 	u32 vbus_ma;
 
-	spinlock_t irq_lock;
-	struct work_struct irq_work;
+	/*
+	 * A mutex, as disabling an IRQ behind an I2C GPIO expander, which
+	 * fusb302_irq_intn() does under it, may sleep
+	 */
+	struct mutex irq_lock;
 	bool irq_suspended;
+	/* The IRQ came before resume, which handles it and enables it again */
 	bool irq_while_suspended;
 	int irq;
 	struct extcon_dev *extcon;
@@ -2252,24 +2256,6 @@ out:
 	return ret;
 }
 
-static irqreturn_t fusb302_irq_intn(int irq, void *dev_id)
-{
-	struct fusb302_chip *chip = dev_id;
-	unsigned long flags;
-
-	/* Disable our level triggered IRQ until our irq_work has cleared it */
-	disable_irq_nosync(chip->irq);
-
-	spin_lock_irqsave(&chip->irq_lock, flags);
-	if (chip->irq_suspended)
-		chip->irq_while_suspended = true;
-	else
-		schedule_work(&chip->irq_work);
-	spin_unlock_irqrestore(&chip->irq_lock, flags);
-
-	return IRQ_HANDLED;
-}
-
 /*
  * Reading an interrupt register clears its flags in the chip, so keep them
  * pending until handled: a bus error on a later read would otherwise lose
@@ -2307,10 +2293,8 @@ static int fusb302_read_interrupts(struct fusb302_chip *chip, u8 *status0)
 	return ret;
 }
 
-static void fusb302_irq_work(struct work_struct *work)
+static void fusb302_irq_handle(struct fusb302_chip *chip)
 {
-	struct fusb302_chip *chip = container_of(work, struct fusb302_chip,
-						 irq_work);
 	int ret = 0;
 	u8 interrupt;
 	u8 interrupta;
@@ -2438,7 +2422,26 @@ static void fusb302_irq_work(struct work_struct *work)
 	}
 done:
 	mutex_unlock(&chip->lock);
-	enable_irq(chip->irq);
+}
+
+static irqreturn_t fusb302_irq_intn(int irq, void *dev_id)
+{
+	struct fusb302_chip *chip = dev_id;
+
+	mutex_lock(&chip->irq_lock);
+	if (chip->irq_suspended) {
+		/* Only once, as resume enables it once */
+		if (!chip->irq_while_suspended)
+			disable_irq_nosync(chip->irq);
+		chip->irq_while_suspended = true;
+		mutex_unlock(&chip->irq_lock);
+		return IRQ_HANDLED;
+	}
+	mutex_unlock(&chip->irq_lock);
+
+	fusb302_irq_handle(chip);
+
+	return IRQ_HANDLED;
 }
 
 static void fusb302_pd_rx_recheck_work(struct work_struct *work)
@@ -2566,7 +2569,7 @@ static int fusb302_probe(struct i2c_client *client)
 	if (!chip->wq)
 		return -ENOMEM;
 
-	spin_lock_init(&chip->irq_lock);
+	mutex_init(&chip->irq_lock);
 	init_tcpc_dev(&chip->tcpc_dev);
 
 	ret = fusb302_debugfs_init(chip);
@@ -2613,10 +2616,6 @@ static int fusb302_probe(struct i2c_client *client)
 	if (ret < 0)
 		return ret;
 
-	ret = devm_work_autocancel(dev, &chip->irq_work, fusb302_irq_work);
-	if (ret < 0)
-		return ret;
-
 	ret = devm_request_threaded_irq(dev, chip->irq, NULL,
 					fusb302_irq_intn,
 					IRQF_ONESHOT | IRQF_TRIGGER_LOW,
@@ -2640,14 +2639,13 @@ static int fusb302_probe(struct i2c_client *client)
 static int fusb302_pm_suspend(struct device *dev)
 {
 	struct fusb302_chip *chip = dev->driver_data;
-	unsigned long flags;
 
-	spin_lock_irqsave(&chip->irq_lock, flags);
+	mutex_lock(&chip->irq_lock);
 	chip->irq_suspended = true;
-	spin_unlock_irqrestore(&chip->irq_lock, flags);
+	mutex_unlock(&chip->irq_lock);
 
-	/* Make sure any pending irq_work is finished before the bus suspends */
-	flush_work(&chip->irq_work);
+	/* Let an IRQ being handled finish before the bus suspends */
+	synchronize_irq(chip->irq);
 	/* No RX FIFO recheck may run until the bus is back either */
 	cancel_delayed_work_sync(&chip->rx_recheck);
 	fusb302_hold_vsafe0v(chip);
@@ -2657,15 +2655,19 @@ static int fusb302_pm_suspend(struct device *dev)
 static int fusb302_pm_resume(struct device *dev)
 {
 	struct fusb302_chip *chip = dev->driver_data;
-	unsigned long flags;
+	bool pending;
 
-	spin_lock_irqsave(&chip->irq_lock, flags);
-	if (chip->irq_while_suspended) {
-		schedule_work(&chip->irq_work);
-		chip->irq_while_suspended = false;
-	}
+	mutex_lock(&chip->irq_lock);
+	pending = chip->irq_while_suspended;
+	chip->irq_while_suspended = false;
 	chip->irq_suspended = false;
-	spin_unlock_irqrestore(&chip->irq_lock, flags);
+	mutex_unlock(&chip->irq_lock);
+
+	/* The IRQ stays disabled until then, so nothing else handles it */
+	if (pending) {
+		fusb302_irq_handle(chip);
+		enable_irq(chip->irq);
+	}
 
 	/* Pick the vSafe0V poll back up if suspend cut it short */
 	scoped_guard(mutex, &chip->lock) {
