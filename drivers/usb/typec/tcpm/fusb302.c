@@ -155,12 +155,21 @@ struct fusb302_chip {
 	bool vbus_on;
 	bool charge_on;
 	bool pd_rx_on;
+	/* TCPM waits for the outcome of a transmission, started at tx_start */
+	bool tx_pending;
+	ktime_t tx_start;
+	/* The driver sent a GoodCRC, for fusb302_pd_check_ack() */
+	bool ack_check;
 	/*
 	 * Bytes read from the RX FIFO but not handled yet: the start of a
 	 * message to read on, or bytes to find the next message in
 	 */
 	u8 rx_buf[FUSB302_RX_MSG_MAX];
 	u8 rx_len;
+	/* The driver sent a GoodCRC to the message starting rx_buf */
+	bool rx_acked;
+	/* ...or it had to, but didn't, so drop that message */
+	bool rx_unacked;
 	/*
 	 * The next message may not be at the start of the buffer.
 	 * Look for its start first before processing.
@@ -175,6 +184,9 @@ struct fusb302_chip {
 	enum typec_cc_polarity cc_polarity;
 	enum typec_cc_status cc1;
 	enum typec_cc_status cc2;
+	/* for a GoodCRC sent by the driver, as the chip does for its own */
+	enum typec_role pwr_role;
+	enum typec_data_role data_role;
 	u32 snk_pdo[PDO_MAX_OBJECTS];
 
 #ifdef CONFIG_DEBUG_FS
@@ -1174,6 +1186,8 @@ static void fusb302_pd_rx_reset(struct fusb302_chip *chip, bool cut_short)
 {
 	chip->rx_len = 0;
 	chip->rx_resync = cut_short;
+	chip->rx_acked = false;
+	chip->rx_unacked = false;
 }
 
 static int fusb302_pd_set_auto_goodcrc(struct fusb302_chip *chip, bool on)
@@ -1188,7 +1202,8 @@ static int fusb302_pd_set_auto_goodcrc(struct fusb302_chip *chip, bool on)
 static int fusb302_pd_set_interrupts(struct fusb302_chip *chip, bool on)
 {
 	int ret = 0;
-	u8 mask_interrupts = FUSB_REG_MASK_COLLISION;
+	/* See fusb302_pd_rx_ack() for CRC_CHK */
+	u8 mask_interrupts = FUSB_REG_MASK_COLLISION | FUSB_REG_MASK_CRC_CHK;
 	u8 maska_interrupts = FUSB_REG_MASKA_RETRYFAIL |
 			      FUSB_REG_MASKA_HARDSENT |
 			      FUSB_REG_MASKA_TX_SUCCESS |
@@ -1209,6 +1224,51 @@ static int fusb302_pd_set_interrupts(struct fusb302_chip *chip, bool on)
 		fusb302_i2c_clear_bits(chip, FUSB_REG_MASKB, maskb_interrupts) :
 		fusb302_i2c_set_bits(chip, FUSB_REG_MASKB, maskb_interrupts);
 	return ret;
+}
+
+/*
+ * See whether a GoodCRC the driver sent collided before releasing chip->lock:
+ * by the next interrupt, TCPM may have started a transmission, and the
+ * COLLISION would then be reported against it. The chip sets COLLISION when
+ * TXON finds CC busy, so it is there to see by now. Reading the register
+ * clears its other bits too: keep those fusb302_irq_handle() acts on pending
+ * for it, but not ACTIVITY, which the GoodCRC itself sets, nor the others the
+ * chip sets with their interrupts masked.
+ */
+static int fusb302_pd_check_ack(struct fusb302_chip *chip)
+{
+	u8 handled = FUSB_REG_INTERRUPT_VBUSOK | FUSB_REG_INTERRUPT_CRC_CHK;
+	u8 interrupt;
+	int ret;
+
+	/* Left set on an error, for fusb302_irq_handle() to tell COLLISION */
+	ret = fusb302_i2c_read(chip, FUSB_REG_INTERRUPT, &interrupt);
+	if (ret < 0)
+		return ret;
+	chip->ack_check = false;
+	if (interrupt & FUSB_REG_INTERRUPT_COLLISION)
+		fusb302_log(chip, "GoodCRC sent by the driver collided");
+	if (chip->intr_bc_lvl)
+		handled |= FUSB_REG_INTERRUPT_BC_LVL;
+	if (chip->intr_comp_chng)
+		handled |= FUSB_REG_INTERRUPT_COMP_CHNG;
+	chip->pending_interrupt |= interrupt & handled;
+
+	return 0;
+}
+
+/*
+ * As fusb302_pd_check_ack(), outside the IRQ handler. Reading INTERRUPT clears
+ * the flags that raise the IRQ, so have the RX FIFO recheck hand what it read
+ * to fusb302_irq_handle(): waking the IRQ thread would do nothing for an IRQ
+ * nested in that of an I2C GPIO expander.
+ */
+static void fusb302_pd_check_ack_async(struct fusb302_chip *chip)
+{
+	if (!chip->ack_check || fusb302_pd_check_ack(chip) < 0)
+		return;
+	if (chip->pending_interrupt)
+		mod_delayed_work(chip->wq, &chip->rx_recheck, 0);
 }
 
 static int fusb302_pd_rx_start(struct fusb302_chip *chip);
@@ -1241,6 +1301,8 @@ static int tcpm_set_pd_rx(struct tcpc_dev *dev, bool on)
 		fusb302_log(chip, "cannot flush pd tx buffer, ret=%d", ret);
 		goto done;
 	}
+	/* Nothing flushed reports its outcome */
+	chip->tx_pending = false;
 	ret = on ? fusb302_pd_rx_start(chip) :
 		   fusb302_pd_set_auto_goodcrc(chip, false);
 	if (ret < 0) {
@@ -1299,6 +1361,8 @@ static int tcpm_set_roles(struct tcpc_dev *dev, bool attached,
 			    ret);
 		goto done;
 	}
+	chip->pwr_role = pwr;
+	chip->data_role = data;
 	fusb302_log(chip, "pd header := %s, %s", typec_role_name[pwr],
 		    typec_data_role_name[data]);
 done:
@@ -1448,6 +1512,13 @@ static int tcpm_pd_transmit(struct tcpc_dev *dev, enum tcpm_transmit_type type,
 	int ret = 0;
 
 	mutex_lock(&chip->lock);
+	/*
+	 * See whether a GoodCRC from the driver collided before this goes out:
+	 * a COLLISION from now on is this transmission's, even should the
+	 * check fail
+	 */
+	fusb302_pd_check_ack_async(chip);
+	chip->ack_check = false;
 	switch (type) {
 	case TCPC_TX_SOP:
 	case TCPC_TX_SOP_PRIME:
@@ -1473,6 +1544,10 @@ static int tcpm_pd_transmit(struct tcpc_dev *dev, enum tcpm_transmit_type type,
 		fusb302_log(chip, "type %s not supported",
 			    transmit_type_name[type]);
 		ret = -EINVAL;
+	}
+	if (ret >= 0) {
+		chip->tx_pending = true;
+		chip->tx_start = ktime_get();
 	}
 	mutex_unlock(&chip->lock);
 
@@ -1853,10 +1928,78 @@ static int fusb302_pd_reset(struct fusb302_chip *chip)
 				    FUSB_REG_RESET_PD_RESET);
 }
 
+static void fusb302_pd_tx_complete(struct fusb302_chip *chip,
+				   enum tcpm_transmit_status status)
+{
+	chip->tx_pending = false;
+	tcpm_pd_transmit_complete(chip->tcpm_port, status);
+}
+
+/*
+ * TCPM waits for the outcome of its last transmission, unless it gave up after
+ * PD_T_TCPC_TX_TIMEOUT, which it does without telling the driver
+ */
+static bool fusb302_pd_tx_waiting(struct fusb302_chip *chip)
+{
+	return chip->tx_pending &&
+	       ktime_ms_delta(ktime_get(), chip->tx_start) <
+	       PD_T_TCPC_TX_TIMEOUT;
+}
+
+/*
+ * The chip only decodes the low four bits of the message type, so it mistakes
+ * Get_Source_Cap_Extended (0x11) for a GoodCRC (0x1): it neither acknowledges
+ * it nor raises GCRCSENT, only CRC_CHK, yet still queues it in the RX FIFO.
+ * Send the GoodCRC from here once the message checks out. It goes out well
+ * after 195us (tTransmit), but the partner retries with the same MessageID and
+ * usually accepts it then, rather than soft reset over and over.
+ */
+static void fusb302_pd_rx_ack(struct fusb302_chip *chip)
+{
+	u16 header = get_unaligned_le16(chip->rx_buf + 1);
+	struct pd_message ack = {};
+	int ret;
+
+	if (chip->rx_discard || chip->rx_acked || pd_header_cnt(header) ||
+	    pd_header_type(header) != PD_CTRL_GET_SOURCE_CAP_EXT ||
+	    (chip->rx_buf[0] & FUSB302_RX_TKN_MASK) == FUSB302_RX_TKN_SOP1)
+		return;
+	chip->rx_acked = true;
+
+	/*
+	 * The outcome of a GoodCRC sent now would pass for that of the
+	 * transmission TCPM waits for, so leave the partner to retry then
+	 */
+	if (fusb302_pd_tx_waiting(chip)) {
+		fusb302_log(chip, "not acknowledging PD message, TX pending");
+		chip->rx_unacked = true;
+		return;
+	}
+
+	/*
+	 * The chip's own GoodCRCs go out as revision 2.0. As it decodes only
+	 * the low four bits of the message type, it treats any GoodCRC it
+	 * sends as one that needs no GoodCRC in return, so it sends this one
+	 * once, without retries or RETRYFAIL, whatever the retry count is.
+	 */
+	ack.header = PD_HEADER_LE(PD_CTRL_GOOD_CRC, chip->pwr_role,
+				  chip->data_role, PD_REV20,
+				  pd_header_msgid(header), 0);
+	ret = fusb302_pd_send_message(chip, TCPC_TX_SOP, &ack);
+	if (ret >= 0) {
+		chip->ack_check = true;
+	} else {
+		fusb302_log(chip, "cannot acknowledge PD message, ret=%d", ret);
+		chip->rx_unacked = true;
+	}
+}
+
 static void fusb302_pd_rx_drop(struct fusb302_chip *chip, int n)
 {
 	chip->rx_len -= n;
 	memmove(chip->rx_buf, chip->rx_buf + n, chip->rx_len);
+	chip->rx_acked = false;
+	chip->rx_unacked = false;
 }
 
 static bool fusb302_pd_rx_is_token(u8 byte)
@@ -1944,6 +2087,7 @@ static int fusb302_pd_read_message(struct fusb302_chip *chip)
 	struct pd_message msg = {};
 	int dropped = 0;
 	int len, off, ret;
+	bool unacked;
 	u8 token;
 
 	for (;;) {
@@ -2002,6 +2146,13 @@ static int fusb302_pd_read_message(struct fusb302_chip *chip)
 		dropped++;
 	}
 
+	/* The CRC checks out: acknowledge it, should the chip not have */
+	fusb302_pd_rx_ack(chip);
+	/*
+	 * The partner retries a message it got no GoodCRC to with the same
+	 * MessageID, which TCPM would drop should it have taken this one in
+	 */
+	unacked = chip->rx_unacked;
 	chip->rx_resync = false;
 	token = chip->rx_buf[0];
 	memcpy(&msg, chip->rx_buf + 1, len - 5);
@@ -2011,7 +2162,7 @@ static int fusb302_pd_read_message(struct fusb302_chip *chip)
 
 	fusb302_log(chip, "PD message header: %x", msg.header);
 	fusb302_log(chip, "PD message len: %d", len);
-	if (chip->rx_discard) {
+	if (chip->rx_discard || unacked) {
 		fusb302_log(chip, "PD message not acknowledged, dropped");
 		goto out;
 	}
@@ -2027,7 +2178,7 @@ static int fusb302_pd_read_message(struct fusb302_chip *chip)
 	 * to check the message type to ensure correct reporting to TCPM.
 	 */
 	if (!len && pd_header_type_le(msg.header) == PD_CTRL_GOOD_CRC)
-		tcpm_pd_transmit_complete(chip->tcpm_port, TCPC_TX_SUCCESS);
+		fusb302_pd_tx_complete(chip, TCPC_TX_SUCCESS);
 	else if ((token & FUSB302_RX_TKN_MASK) == FUSB302_RX_TKN_SOP1)
 		tcpm_pd_receive(chip->tcpm_port, &msg, TCPC_TX_SOP_PRIME);
 	else
@@ -2252,6 +2403,11 @@ out:
 	if (ret < 0 && gcrc_on)
 		fusb302_pd_set_auto_goodcrc(chip, false);
 	chip->rx_discard = false;
+	/*
+	 * A GoodCRC sent while reading the FIFO out: see whether it collided
+	 * before TCPM may start a transmission the collision would pass for
+	 */
+	fusb302_pd_check_ack_async(chip);
 
 	return ret;
 }
@@ -2307,6 +2463,7 @@ static void fusb302_irq_handle(struct fusb302_chip *chip)
 	bool intr_comp_chng;
 
 	mutex_lock(&chip->lock);
+again:
 	/* grab a snapshot of intr flags */
 	intr_togdone = chip->intr_togdone;
 	intr_bc_lvl = chip->intr_bc_lvl;
@@ -2371,14 +2528,36 @@ static void fusb302_irq_handle(struct fusb302_chip *chip)
 		}
 	}
 
+	/* Not for TCPM if it came from a GoodCRC the driver sent */
 	if (interrupt & FUSB_REG_INTERRUPT_COLLISION) {
 		fusb302_log(chip, "IRQ: PD collision");
-		tcpm_pd_transmit_complete(chip->tcpm_port, TCPC_TX_FAILED);
+		if (chip->ack_check)
+			chip->ack_check = false;
+		else if (chip->tx_pending)
+			fusb302_pd_tx_complete(chip, TCPC_TX_FAILED);
 	}
 
 	if (interrupta & FUSB_REG_INTERRUPTA_RETRYFAIL) {
 		fusb302_log(chip, "IRQ: PD retry failed");
-		tcpm_pd_transmit_complete(chip->tcpm_port, TCPC_TX_FAILED);
+		if (chip->tx_pending)
+			fusb302_pd_tx_complete(chip, TCPC_TX_FAILED);
+	}
+
+	/*
+	 * A message the chip didn't acknowledge raises CRC_CHK alone: read it
+	 * out as soon as TCPM has the outcome of a transmission that failed,
+	 * as the GoodCRC is past due already, but no sooner, as a GoodCRC sent
+	 * meanwhile would get mixed up with it. Those that came before PD was
+	 * on, which nothing acknowledged, were dropped then.
+	 */
+	if (chip->pd_rx_on && (interrupt & FUSB_REG_INTERRUPT_CRC_CHK) &&
+	    !(interrupta & FUSB_REG_INTERRUPTA_TX_SUCCESS) &&
+	    !(interruptb & FUSB_REG_INTERRUPTB_GCRCSENT)) {
+		/* Still handle the other events then */
+		ret = fusb302_pd_rx_drain(chip);
+		if (ret < 0)
+			fusb302_log(chip,
+				    "cannot read in PD message, ret=%d", ret);
 	}
 
 	if (interrupta & FUSB_REG_INTERRUPTA_HARDSENT) {
@@ -2388,7 +2567,7 @@ static void fusb302_irq_handle(struct fusb302_chip *chip)
 			fusb302_log(chip, "cannot PD reset, ret=%d", ret);
 			goto done;
 		}
-		tcpm_pd_transmit_complete(chip->tcpm_port, TCPC_TX_SUCCESS);
+		fusb302_pd_tx_complete(chip, TCPC_TX_SUCCESS);
 	}
 
 	if (interrupta & FUSB_REG_INTERRUPTA_TX_SUCCESS) {
@@ -2421,6 +2600,13 @@ static void fusb302_irq_handle(struct fusb302_chip *chip)
 		}
 	}
 done:
+	/*
+	 * Not right after the GoodCRC, which would hold up the next one to a
+	 * retry queued meanwhile. Then handle what the check read.
+	 */
+	if (chip->ack_check && fusb302_pd_check_ack(chip) >= 0 &&
+	    chip->pending_interrupt)
+		goto again;
 	mutex_unlock(&chip->lock);
 }
 
@@ -2448,6 +2634,7 @@ static void fusb302_pd_rx_recheck_work(struct work_struct *work)
 {
 	struct fusb302_chip *chip = container_of(work, struct fusb302_chip,
 						 rx_recheck.work);
+	bool pending;
 	int ret;
 
 	mutex_lock(&chip->lock);
@@ -2457,7 +2644,14 @@ static void fusb302_pd_rx_recheck_work(struct work_struct *work)
 			fusb302_log(chip, "cannot read in PD message, ret=%d",
 				    ret);
 	}
+	if (chip->ack_check)
+		fusb302_pd_check_ack(chip);
+	pending = chip->pending_interrupt;
 	mutex_unlock(&chip->lock);
+
+	/* What fusb302_pd_check_ack() read no longer raises the IRQ */
+	if (pending)
+		fusb302_irq_handle(chip);
 }
 
 #define PDO_FIXED_FLAGS \
@@ -2675,9 +2869,12 @@ static int fusb302_pm_resume(struct device *dev)
 		fusb302_track_vsafe0v(chip);
 	}
 
-	/* Look at the RX FIFO again, in case suspend cut a recheck short */
+	/*
+	 * Look at the RX FIFO again, in case suspend cut a recheck short, and
+	 * at the interrupts a check of a GoodCRC left pending
+	 */
 	mutex_lock(&chip->lock);
-	if (chip->pd_rx_on)
+	if (chip->pd_rx_on || chip->pending_interrupt)
 		mod_delayed_work(chip->wq, &chip->rx_recheck, 0);
 	mutex_unlock(&chip->lock);
 
