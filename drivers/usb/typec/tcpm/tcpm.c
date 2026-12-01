@@ -709,6 +709,8 @@ struct tcpm_port {
 	enum tcpm_transmit_type soft_reset_sop_type;
 	/* The Soft_Reset in SOFT_RESET_SEND went to the cable plug */
 	bool soft_reset_sent_prime;
+	/* The cable plug awaits the Soft_Reset due after a VCONN Swap */
+	bool cable_needs_soft_reset;
 	/*
 	 * Prior to discovering the port partner's Specification Revision, the
 	 * Vconn source and cable plug will use the lower of their two revisions.
@@ -1293,6 +1295,9 @@ static int tcpm_set_vconn(struct tcpm_port *port, bool enable)
 	if (!ret) {
 		port->vconn_role = enable ? TYPEC_SOURCE : TYPEC_SINK;
 		typec_set_vconn_role(port->typec_port, port->vconn_role);
+		/* No longer this port's to send */
+		if (!enable)
+			port->cable_needs_soft_reset = false;
 	}
 
 	return ret;
@@ -3138,6 +3143,19 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 		if (!tcpm_can_send_vdm(port->state)) {
 			port->vdm_sm_running = false;
 			break;
+		}
+
+		/*
+		 * A partner AMS took the place of the Soft_Reset due after a
+		 * VCONN Swap: send it first, discovery resumes after it
+		 */
+		if (port->vdm_sop_type == TCPC_TX_SOP_PRIME &&
+		    port->cable_needs_soft_reset) {
+			tcpm_set_state(port, VCONN_SWAP_SEND_SOFT_RESET,
+				       PD_T_VCONN_STABLE);
+			port->vdm_state = VDM_STATE_ERR_BUSY;
+			tcpm_vdm_req_done(port);
+			return;
 		}
 
 		/* TODO: AMS operation for Unstructured VDM */
@@ -6575,6 +6593,7 @@ static void run_state_machine(struct tcpm_port *port)
 			port->soft_reset_sop_type == TCPC_TX_SOP_PRIME;
 		if (port->soft_reset_sent_prime) {
 			port->soft_reset_sop_type = TCPC_TX_SOP;
+			port->cable_needs_soft_reset = false;
 			port->message_id_prime = 0;
 			port->rx_msgid_prime = -1;
 			tcpm_pd_send_control(port, PD_CTRL_SOFT_RESET, TCPC_TX_SOP_PRIME);
@@ -6780,11 +6799,13 @@ static void run_state_machine(struct tcpm_port *port)
 		 * Note that a Cable Plug or VPD will not be ready for PD
 		 * Communication until tVCONNStable after VCONN has been applied
 		 */
-		if (!ret)
+		if (!ret) {
+			port->cable_needs_soft_reset = true;
 			tcpm_set_state(port, VCONN_SWAP_SEND_SOFT_RESET,
 				       PD_T_VCONN_STABLE);
-		else
+		} else {
 			tcpm_set_state(port, ready_state(port), 0);
+		}
 		break;
 	case VCONN_SWAP_TURN_OFF_VCONN:
 		tcpm_set_vconn(port, false);
