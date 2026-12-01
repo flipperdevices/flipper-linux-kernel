@@ -1860,6 +1860,8 @@
 };
 
 &vop {
+	/* full-width overlays at 4K on HDMI, Esmart3 goes unused */
+	rockchip,esmart-line-buffer-mode = "4k-4k-4k";
 	status = "okay";
 };
 
