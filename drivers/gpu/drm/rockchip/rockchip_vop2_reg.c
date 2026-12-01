@@ -1556,6 +1556,7 @@ static unsigned long rk3576_set_intf_mux(struct vop2_video_port *vp, int id, u32
 	ctrl &= ~RK3576_DSP_IF_DCLK_SEL_OUT;
 	ctrl &= ~RK3576_DSP_IF_PCLK_DIV;
 	ctrl &= ~RK3576_DSP_IF_MUX;
+	ctrl &= ~RK3576_DSP_IF_PIN_POL;
 	ctrl |= RK3576_DSP_IF_CFG_DONE_IMD;
 	ctrl |= if_dclk_sel | if_pixclk_div;
 	ctrl |= RK3576_DSP_IF_CLK_OUT_EN | RK3576_DSP_IF_EN;
