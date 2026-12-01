@@ -118,6 +118,18 @@ properties:
     description:
       Phandle to PMU GRF used for query vop memory bisr status on rk3588.
 
+  rockchip,esmart-line-buffer-mode:
+    $ref: /schemas/types.yaml#/definitions/string
+    enum:
+      - 4k-4k-2k-2k
+      - 4k-4k-4k
+    default: 4k-4k-2k-2k
+    description:
+      How the rk3576 shares its Esmart line buffers. In 4k-4k-2k-2k, Esmart0
+      and Esmart1 hold lines of the full 4096 pixels, Esmart2 and Esmart3 of
+      2048. In 4k-4k-4k, Esmart0, Esmart1 and Esmart2 hold full lines and
+      Esmart3 is not available.
+
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
 
@@ -182,6 +194,7 @@ allOf:
         rockchip,vo1-grf: false
         rockchip,vop-grf: false
         rockchip,pmu: false
+        rockchip,esmart-line-buffer-mode: false
 
       required:
         - rockchip,grf
@@ -289,6 +302,8 @@ allOf:
             - port@1
             - port@2
             - port@3
+
+        rockchip,esmart-line-buffer-mode: false
 
       required:
         - rockchip,grf
