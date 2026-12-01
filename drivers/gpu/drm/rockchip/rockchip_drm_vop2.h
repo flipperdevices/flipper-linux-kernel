@@ -75,9 +75,11 @@ enum vop2_scale_down_mode {
 /*
  * How the RK3576 shares its Esmart line buffers between Esmart0..3, as
  * programmed into RK3576_SYS_ESMART_PD_CTRL__LB_MODE: in 4K/4K/2K/2K mode,
- * the reset default, Esmart2 and Esmart3 hold lines of half the width.
+ * the reset default, Esmart2 and Esmart3 hold lines of half the width; in
+ * 4K/4K/4K mode Esmart2 holds full lines and Esmart3 has no line buffer.
  */
 enum vop2_esmart_lb_mode {
+	VOP2_ESMART_LB_4K_4K_4K = 2,
 	VOP2_ESMART_LB_4K_4K_2K_2K = 3,
 };
 

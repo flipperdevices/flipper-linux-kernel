@@ -1409,10 +1409,13 @@ static int vop2_win_line_buffer_width(const struct vop2_win *win)
 
 	switch (win->data->phys_id) {
 	case ROCKCHIP_VOP2_ESMART2:
-	case ROCKCHIP_VOP2_ESMART3:
 		if (vop2->esmart_lb_mode == VOP2_ESMART_LB_4K_4K_2K_2K)
 			return width / 2;
 		return width;
+	case ROCKCHIP_VOP2_ESMART3:
+		if (vop2->esmart_lb_mode == VOP2_ESMART_LB_4K_4K_2K_2K)
+			return width / 2;
+		return 0;
 	default:
 		return width;
 	}
@@ -3100,6 +3103,12 @@ static bool vop2_is_mirror_win(struct vop2_win *win)
 	}
 }
 
+/* a mirror window, or one left without a line buffer, gets no plane */
+static bool vop2_win_has_plane(struct vop2_win *win)
+{
+	return !vop2_is_mirror_win(win) && vop2_win_line_buffer_width(win);
+}
+
 static int vop2_create_crtcs(struct vop2 *vop2)
 {
 	const struct vop2_data *vop2_data = vop2->data;
@@ -3186,7 +3195,7 @@ static int vop2_create_crtcs(struct vop2 *vop2)
 			if (!(win->data->possible_vp_mask & BIT(vp->id)))
 				continue;
 
-			if (vop2_is_mirror_win(win))
+			if (!vop2_win_has_plane(win))
 				continue;
 
 			/*
@@ -3231,7 +3240,7 @@ static int vop2_create_crtcs(struct vop2 *vop2)
 		if (win->base.type == DRM_PLANE_TYPE_PRIMARY)
 			continue;
 
-		if (vop2_is_mirror_win(win))
+		if (!vop2_win_has_plane(win))
 			continue;
 
 		win->type = DRM_PLANE_TYPE_OVERLAY;
@@ -3437,6 +3446,26 @@ static const struct regmap_config vop2_regmap_config = {
 	.cache_type	= REGCACHE_MAPLE,
 };
 
+static int vop2_esmart_lb_mode_init(struct vop2 *vop2)
+{
+	const char *mode;
+
+	vop2->esmart_lb_mode = VOP2_ESMART_LB_4K_4K_2K_2K;
+
+	if (vop2->data->soc_id != 3576 ||
+	    of_property_read_string(vop2->dev->of_node,
+				    "rockchip,esmart-line-buffer-mode", &mode))
+		return 0;
+
+	if (!strcmp(mode, "4k-4k-4k"))
+		vop2->esmart_lb_mode = VOP2_ESMART_LB_4K_4K_4K;
+	else if (strcmp(mode, "4k-4k-2k-2k"))
+		return dev_err_probe(vop2->dev, -EINVAL,
+				     "unknown Esmart line buffer mode %s\n", mode);
+
+	return 0;
+}
+
 static int vop2_bind(struct device *dev, struct device *master, void *data)
 {
 	struct platform_device *pdev = to_platform_device(dev);
@@ -3462,7 +3491,10 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 	vop2->ops = vop2_data->ops;
 	vop2->version = vop2_data->version;
 	vop2->drm = drm;
-	vop2->esmart_lb_mode = VOP2_ESMART_LB_4K_4K_2K_2K;
+
+	ret = vop2_esmart_lb_mode_init(vop2);
+	if (ret)
+		return ret;
 
 	dev_set_drvdata(dev, vop2);
 
