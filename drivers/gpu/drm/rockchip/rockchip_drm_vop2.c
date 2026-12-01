@@ -7,6 +7,7 @@
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/delay.h>
+#include <linux/hw_bitfield.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/media-bus-format.h>
@@ -940,6 +941,12 @@ static int vop2_enable(struct vop2 *vop2)
 	if (vop2->version == VOP_VERSION_RK3588)
 		rk3588_vop2_power_domain_enable_all(vop2);
 
+	/* set the line buffer sharing, not keep what reset or firmware left */
+	if (vop2->data->soc_id == 3576)
+		vop2_writel(vop2, RK3576_SYS_ESMART_PD_CTRL,
+			    FIELD_PREP_WM16(RK3576_SYS_ESMART_PD_CTRL__LB_MODE,
+					    vop2->esmart_lb_mode));
+
 	if (vop2->version <= VOP_VERSION_RK3588) {
 		vop2->old_layer_sel = vop2_readl(vop2, RK3568_OVL_LAYER_SEL);
 		vop2->old_port_sel = vop2_readl(vop2, RK3568_OVL_PORT_SEL);
@@ -1387,6 +1394,30 @@ static int vop2_plane_left_in_splice(struct drm_plane *plane,
 	return vop2_vp_uses_splice(to_vop2_video_port(lcrtc), lcstate);
 }
 
+/*
+ * The widest line a window's line buffer holds. A window scales between its
+ * line buffer and the smaller of its source and destination widths, so that
+ * is the width it has to hold.
+ */
+static int vop2_win_line_buffer_width(const struct vop2_win *win)
+{
+	const struct vop2 *vop2 = win->vop2;
+	int width = vop2->data->max_input.width;
+
+	if (vop2->data->soc_id != 3576)
+		return width;
+
+	switch (win->data->phys_id) {
+	case ROCKCHIP_VOP2_ESMART2:
+	case ROCKCHIP_VOP2_ESMART3:
+		if (vop2->esmart_lb_mode == VOP2_ESMART_LB_4K_4K_2K_2K)
+			return width / 2;
+		return width;
+	default:
+		return width;
+	}
+}
+
 static int vop2_plane_atomic_check(struct drm_plane *plane,
 				   struct drm_atomic_commit *astate)
 {
@@ -1453,6 +1484,13 @@ static int vop2_plane_atomic_check(struct drm_plane *plane,
 	if (src_w > max_src_w || src_h > vop2_data->max_input.height) {
 		drm_dbg_kms(vop2->drm, "Invalid source: %dx%d. max input: %dx%d\n",
 			    src_w, src_h, max_src_w, vop2_data->max_input.height);
+		return -EINVAL;
+	}
+
+	if (min(src_w, dest_w) > vop2_win_line_buffer_width(win)) {
+		drm_dbg_kms(vop2->drm, "%s: %d->%d wide exceeds its %d wide line buffer\n",
+			    win->data->name, src_w, dest_w,
+			    vop2_win_line_buffer_width(win));
 		return -EINVAL;
 	}
 
@@ -3424,6 +3462,7 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
 	vop2->ops = vop2_data->ops;
 	vop2->version = vop2_data->version;
 	vop2->drm = drm;
+	vop2->esmart_lb_mode = VOP2_ESMART_LB_4K_4K_2K_2K;
 
 	dev_set_drvdata(dev, vop2);
 

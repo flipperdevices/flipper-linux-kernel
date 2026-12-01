@@ -73,6 +73,15 @@ enum vop2_scale_down_mode {
 };
 
 /*
+ * How the RK3576 shares its Esmart line buffers between Esmart0..3, as
+ * programmed into RK3576_SYS_ESMART_PD_CTRL__LB_MODE: in 4K/4K/2K/2K mode,
+ * the reset default, Esmart2 and Esmart3 hold lines of half the width.
+ */
+enum vop2_esmart_lb_mode {
+	VOP2_ESMART_LB_4K_4K_2K_2K = 3,
+};
+
+/*
  * vop2 internal power domain id,
  * should be all none zero, 0 will be treat as invalid;
  */
@@ -358,6 +367,8 @@ struct vop2 {
 	 * total number of hardware windows.
 	 */
 	u32 registered_num_wins;
+	/* Esmart line buffer sharing on rk3576 */
+	enum vop2_esmart_lb_mode esmart_lb_mode;
 
 	struct resource *res;
 	void __iomem *regs;
@@ -472,6 +483,7 @@ enum dst_factor_mode {
 #define RK3568_DSP_IF_CTRL			0x02c
 #define RK3568_DSP_IF_POL			0x030
 #define RK3576_SYS_CLUSTER_PD_CTRL_IMD		0x030
+#define RK3576_SYS_ESMART_PD_CTRL		0x034
 #define RK3588_SYS_PD_CTRL			0x034
 #define RK3568_WB_CTRL				0x40
 #define RK3568_WB_XSCAL_FACTOR			0x44
@@ -697,6 +709,8 @@ enum dst_factor_mode {
 #define RK3568_HDR_OETF_XN1			0x2300
 
 #define RK3568_REG_CFG_DONE__GLB_CFG_DONE_EN		BIT(15)
+
+#define RK3576_SYS_ESMART_PD_CTRL__LB_MODE		GENMASK(7, 6)
 
 #define RK3568_VP_DSP_CTRL__STANDBY			BIT(31)
 #define RK3568_VP_DSP_CTRL__DSP_LUT_EN			BIT(28)
