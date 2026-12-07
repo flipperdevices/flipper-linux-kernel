@@ -962,6 +962,7 @@
 		connector {
 			compatible = "usb-c-connector";
 			label = "USB-C1";
+			charging-adapter-pdp-milliwatt = <60000>;
 			data-role = "dual";
 			pd-revision = /bits/ 8 <0x3 0x1 0x1 0x8>;
 			power-role = "dual";
