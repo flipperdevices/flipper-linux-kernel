@@ -1001,6 +1001,7 @@
 							       PDO_FIXED_USB_COMM |
 							       PDO_FIXED_DATA_SWAP)
 						     PDO_VAR(3600, 24000, 3300)
+						     PDO_SPR_AVS_SNK_APDO(3300, 3300)
 						     PDO_PPS_APDO(3600, 24000, 3300)>;
 					source-pdos = <PDO_FIXED(5000, 3000,
 								 PDO_FIXED_DUAL_ROLE |
@@ -1017,6 +1018,7 @@
 							       PDO_FIXED_USB_COMM |
 							       PDO_FIXED_DATA_SWAP)
 						     PDO_VAR(3600, 24000, 3300)
+						     PDO_SPR_AVS_SNK_APDO(3300, 3300)
 						     PDO_PPS_APDO(3600, 24000, 3300)>;
 					source-pdos = <PDO_FIXED(5000, 3000,
 								 PDO_FIXED_DUAL_ROLE |
@@ -1038,6 +1040,7 @@
 							       PDO_FIXED_USB_COMM |
 							       PDO_FIXED_DATA_SWAP)
 						     PDO_VAR(3600, 24000, 3300)
+						     PDO_SPR_AVS_SNK_APDO(3300, 3300)
 						     PDO_PPS_APDO(3600, 24000, 3300)>;
 					source-pdos = <PDO_FIXED(5000, 3000,
 								 PDO_FIXED_DUAL_ROLE |
