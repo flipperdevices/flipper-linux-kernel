@@ -968,7 +968,8 @@ static int bq25792_set_jeita(struct bq257xx_chg *pdata)
  * @pdata: driver platform data
  *
  * Initialize the BQ25792 by disabling the watchdog, enabling discharge
- * current sensing with 5A limit, and configuring input current regulation.
+ * current sensing without an OTG discharge current limit, and configuring
+ * input current regulation.
  * Set the charge current, charge voltage, minimum system voltage, and
  * input current limit from platform data. Enable and configure the ADC
  * to measure all available channels, and program the battery charging
@@ -992,13 +993,15 @@ static int bq25792_hw_init(struct bq257xx_chg *pdata)
 		return ret;
 
 	/*
-	 * Enable battery discharge current sensing, 5A discharge current
-	 * limit, input current regulation and ship FET functions
+	 * Enable battery discharge current sensing, input current regulation
+	 * and ship FET functions. No OTG discharge current limit: JEITA
+	 * scales it down along with the charge current, even though it
+	 * shouldn't by the datasheet, and it breaks OTG output.
 	 */
 	ret = regmap_write(regmap, BQ25792_REG14_CHARGER_CONTROL_5,
 			   BQ25792_REG14_SFET_PRESENT |
 			   BQ25792_REG14_EN_IBAT |
-			   BQ25792_IBAT_5A |
+			   BQ25792_IBAT_UNLIM |
 			   BQ25792_REG14_EN_IINDPM);
 	if (ret)
 		return ret;
