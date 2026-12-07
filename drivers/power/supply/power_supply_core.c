@@ -877,7 +877,7 @@ int power_supply_get_battery_info(struct power_supply *psy,
 		info->temp_min = min_max[0];
 		info->temp_max = min_max[1];
 	}
-	if (!fwnode_property_read_u32_array(fwnode, "charge-temp-range-celsius",
+	if (!fwnode_property_read_u32_array(fwnode, "charge-range-celsius",
 					    min_max, ARRAY_SIZE(min_max))) {
 		info->temp_charge_min = min_max[0];
 		info->temp_charge_max = min_max[1];
