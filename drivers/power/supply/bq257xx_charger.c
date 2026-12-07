@@ -1678,11 +1678,17 @@ static int bq257xx_charger_init(struct power_supply *psy)
 static const struct power_supply_desc bq257xx_power_supply_desc = {
 	.name = "bq257xx-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
-	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_C) |
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_ACA) |
+		     BIT(POWER_SUPPLY_USB_TYPE_C) |
 		     BIT(POWER_SUPPLY_USB_TYPE_PD) |
 		     BIT(POWER_SUPPLY_USB_TYPE_PD_DRP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS) |
-		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_SPR_AVS) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS),
 	.properties = bq257xx_power_supply_props,
 	.num_properties = ARRAY_SIZE(bq257xx_power_supply_props),
 	.get_property = bq257xx_get_charger_property,
