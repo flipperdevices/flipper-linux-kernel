@@ -112,13 +112,12 @@ properties:
 
   operating-range-celsius:
     description: operating temperature range of a battery, in which it can be
-      discharged. Charging may be further restricted by
-      charge-temp-range-celsius.
+      discharged. Charging may be further restricted by charge-range-celsius.
     items:
       - description: minimum temperature at which battery can operate
       - description: maximum temperature at which battery can operate
 
-  charge-temp-range-celsius:
+  charge-range-celsius:
     description: temperature range in which the battery can be charged, within
       operating-range-celsius. If absent, the battery can be charged in all of
       operating-range-celsius. Outside this range the battery is not charged.
@@ -134,7 +133,7 @@ properties:
 
   alert-celsius:
     description: safe range of battery temperature. Where a limit of this
-      range lies within charge-temp-range-celsius, the battery is charged
+      range lies within charge-range-celsius, the battery is charged
       between the two limits with the alert-low-temp-charge-* or
       alert-high-temp-charge-* settings. Each of those that is absent falls
       back to the corresponding constant-charge-* setting.
@@ -145,25 +144,25 @@ properties:
   alert-low-temp-charge-current-microamp:
     description: charge current in place of
       constant-charge-current-max-microamp, while the battery temperature is
-      between the lower limits of charge-temp-range-celsius and alert-celsius
+      between the lower limits of charge-range-celsius and alert-celsius
     minimum: 1
 
   alert-low-temp-charge-voltage-microvolt:
     description: charge voltage in place of
       constant-charge-voltage-max-microvolt, while the battery temperature is
-      between the lower limits of charge-temp-range-celsius and alert-celsius
+      between the lower limits of charge-range-celsius and alert-celsius
     minimum: 1
 
   alert-high-temp-charge-current-microamp:
     description: charge current in place of
       constant-charge-current-max-microamp, while the battery temperature is
-      between the upper limits of alert-celsius and charge-temp-range-celsius
+      between the upper limits of alert-celsius and charge-range-celsius
     minimum: 1
 
   alert-high-temp-charge-voltage-microvolt:
     description: charge voltage in place of
       constant-charge-voltage-max-microvolt, while the battery temperature is
-      between the upper limits of alert-celsius and charge-temp-range-celsius
+      between the upper limits of alert-celsius and charge-range-celsius
     minimum: 1
 
   # The volt-drop* -properties describe voltage-drop for a battery, described
@@ -238,7 +237,7 @@ examples:
         ocv-capacity-table-2 = <4250000 100>, <4200000 95>, <4185000 90>;
         resistance-temp-table = <20 100>, <10 90>, <0 80>, <(-10) 60>;
         operating-range-celsius = <(-30) 50>;
-        charge-temp-range-celsius = <0 45>;
+        charge-range-celsius = <0 45>;
         ambient-celsius = <(-5) 50>;
         alert-celsius = <0 40>;
         alert-high-temp-charge-current-microamp = <450000>;
