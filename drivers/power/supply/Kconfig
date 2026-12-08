@@ -817,6 +817,7 @@ config CHARGER_BQ2515X
 
 config CHARGER_BQ257XX
 	tristate "TI BQ257XX battery charger family"
+	depends on IIO
 	depends on MFD_BQ257XX
 	help
 	  Say Y to enable support for the TI BQ257XX family of battery
