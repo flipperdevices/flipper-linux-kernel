@@ -77,6 +77,7 @@ struct bq257xx_adc {
  * @bq257xx_set_iindpm: set maximum input current (in uA)
  * @bq257xx_set_vindpm: optional, set the input voltage limit for a source
  *			voltage (in uV)
+ * @bq257xx_set_ico: optional, enable or disable input current optimization
  * @bq257xx_get_cur: get battery current from ADC (in uA)
  * @bq257xx_get_vbat: get battery voltage from ADC (in uV)
  * @bq257xx_get_min_vsys: get minimum system voltage (in uV)
@@ -104,6 +105,7 @@ struct bq257xx_chip_info {
 	int (*bq257xx_get_iindpm)(struct bq257xx_chg *pdata, int *intval);
 	int (*bq257xx_set_iindpm)(struct bq257xx_chg *pdata, int iindpm);
 	int (*bq257xx_set_vindpm)(struct bq257xx_chg *pdata, int vbus);
+	int (*bq257xx_set_ico)(struct bq257xx_chg *pdata, bool enable);
 	int (*bq257xx_get_cur)(struct bq257xx_chg *pdata, int *intval);
 	int (*bq257xx_get_vbat)(struct bq257xx_chg *pdata, int *intval);
 	int (*bq257xx_get_min_vsys)(struct bq257xx_chg *pdata, int *intval);
@@ -841,6 +843,21 @@ static int bq25792_set_vindpm(struct bq257xx_chg *pdata, int vbus)
 	return regmap_write(pdata->bq->regmap, BQ25792_REG05_INPUT_VOLTAGE_LIMIT,
 			    FIELD_PREP(BQ25792_REG05_VINDPM_MASK,
 				       vindpm / BQ25792_VINDPM_STEP_UV));
+}
+
+/**
+ * bq25792_set_ico() - Enable or disable the Input Current Optimizer
+ * @pdata: driver platform data
+ * @enable: whether the source needs its current limit found
+ *
+ * Return: Returns 0 on success or error on failure to write.
+ */
+static int bq25792_set_ico(struct bq257xx_chg *pdata, bool enable)
+{
+	return regmap_update_bits(pdata->bq->regmap,
+				  BQ25792_REG0F_CHARGER_CONTROL_0,
+				  BQ25792_REG0F_EN_ICO,
+				  enable ? BQ25792_REG0F_EN_ICO : 0);
 }
 
 /**
@@ -1631,6 +1648,20 @@ static void bq257xx_apply_vindpm(struct bq257xx_chg *pdata, int vbus)
 	pdata->vbus_supply = vbus;
 }
 
+static bool bq257xx_usb_type_is_pd(int usb_type)
+{
+	switch (usb_type) {
+	case POWER_SUPPLY_USB_TYPE_PD:
+	case POWER_SUPPLY_USB_TYPE_PD_DRP:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS:
+	case POWER_SUPPLY_USB_TYPE_PD_SPR_AVS:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /**
  * bq257xx_external_power_changed() - Handler for external power change
  * @psy: Power supply data
@@ -1643,7 +1674,8 @@ static void bq257xx_apply_vindpm(struct bq257xx_chg *pdata, int vbus)
  * supplier reports what it offers. A limit set by userspace takes precedence
  * until the supplier changes what it allows. Chips that erase their limits
  * when the input changes get the max charge current and voltage programmed
- * again as well, or they would not charge.
+ * again as well, or they would not charge. Input current optimization runs
+ * only for sources without a USB PD contract, which states their current.
  */
 static void bq257xx_external_power_changed(struct power_supply *psy)
 {
@@ -1653,6 +1685,8 @@ static void bq257xx_external_power_changed(struct power_supply *psy)
 
 	pdata->supplied = power_supply_am_i_supplied(psy);
 	if (!pdata->supplied) {
+		if (pdata->chip->bq257xx_set_ico)
+			pdata->chip->bq257xx_set_ico(pdata, true);
 		bq257xx_apply_iindpm(pdata, 0);
 		if (pdata->chip->bq257xx_set_vindpm)
 			bq257xx_apply_vindpm(pdata, 0);
@@ -1667,6 +1701,11 @@ static void bq257xx_external_power_changed(struct power_supply *psy)
 		goto out;
 
 	pdata->usb_type = val.intval;
+
+	/* Before the limits, which restart the optimizer when written */
+	if (pdata->chip->bq257xx_set_ico)
+		pdata->chip->bq257xx_set_ico(pdata,
+					     !bq257xx_usb_type_is_pd(pdata->usb_type));
 
 	ret = power_supply_get_property_from_supplier(psy,
 						      POWER_SUPPLY_PROP_CURRENT_MAX,
@@ -2020,6 +2059,7 @@ static const struct bq257xx_chip_info bq25792_chip_info = {
 		.bq257xx_get_iindpm = &bq25792_get_iindpm,
 		.bq257xx_set_iindpm = &bq25792_set_iindpm,
 		.bq257xx_set_vindpm = &bq25792_set_vindpm,
+		.bq257xx_set_ico = &bq25792_set_ico,
 		.bq257xx_get_cur = &bq25792_get_cur,
 		.bq257xx_get_vbat = &bq25792_get_vbat,
 		.bq257xx_get_min_vsys = &bq25792_get_min_vsys,
