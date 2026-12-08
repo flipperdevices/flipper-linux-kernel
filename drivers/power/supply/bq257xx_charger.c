@@ -26,6 +26,8 @@ struct bq257xx_chg;
 #define BQ257XX_STATE_FAULTS	BIT(2)
 #define BQ257XX_STATE_ALL	(BQ257XX_STATE_ONLINE | BQ257XX_STATE_CHARGE | \
 				 BQ257XX_STATE_FAULTS)
+/* Sampled on request only, as the loops toggle too often to notify about */
+#define BQ257XX_STATE_REGULATION	BIT(3)
 
 /* Input current available from a USB 2.0 port without negotiation */
 #define BQ257XX_USB_DEFAULT_UA	500000
@@ -38,6 +40,8 @@ struct bq257xx_chg;
 
 /**
  * struct bq257xx_chip_info - chip specific routines
+ * @properties: power supply properties the chip reports
+ * @num_properties: number of entries in @properties
  * @default_iindpm_uA: default input current limit in microamps
  * @irq_flags: interrupt trigger type
  * @reapply_limits: input changes reset the limits, so program them on each
@@ -61,6 +65,8 @@ struct bq257xx_chg;
  * @bq257xx_wdt_stop: stop the device watchdog, with bq257xx_wdt_kick
  */
 struct bq257xx_chip_info {
+	const enum power_supply_property *properties;
+	size_t num_properties;
 	int default_iindpm_uA;
 	unsigned long irq_flags;
 	bool reapply_limits;
@@ -96,6 +102,9 @@ struct bq257xx_chip_info {
  * @ov_fault: charger reports over voltage fault
  * @batoc_fault: charger reports battery over current fault
  * @oc_fault: charger reports over current fault
+ * @iindpm_active: input current regulation is active
+ * @vindpm_active: input voltage regulation is active
+ * @treg_active: thermal regulation is active
  * @usb_type: USB type reported from parent power supply
  * @supplied: Status of parent power supply
  * @lock: protects the device state, notified_* and iindpm_* fields
@@ -138,6 +147,9 @@ struct bq257xx_chg {
 	bool ov_fault;
 	bool batoc_fault;
 	bool oc_fault;
+	bool iindpm_active;
+	bool vindpm_active;
+	bool treg_active;
 	int usb_type;
 	int supplied;
 	struct mutex lock;
@@ -244,6 +256,12 @@ static int bq25703_get_state(struct bq257xx_chg *pdata, unsigned int what)
 	pdata->overvoltage = pdata->ov_fault || pdata->batoc_fault;
 	pdata->oc_fault = reg & BQ25703_STS_FAULT_ACOC;
 
+	/* In OTG mode the bits report output regulation instead */
+	pdata->iindpm_active = !(reg & BQ25703_STS_IN_OTG) &&
+			       (reg & BQ25703_STS_IN_IINDPM);
+	pdata->vindpm_active = !(reg & BQ25703_STS_IN_OTG) &&
+			       (reg & BQ25703_STS_IN_VINDPM);
+
 	return 0;
 }
 
@@ -254,7 +272,8 @@ static int bq25703_get_state(struct bq257xx_chg *pdata, unsigned int what)
  *
  * Get the current state of the BQ25792 charger by reading the status
  * registers that hold the requested parts. Updates the online, charging,
- * overvoltage, and fault status fields in the driver data structure.
+ * overvoltage, fault and regulation status fields in the driver data
+ * structure.
  *
  * Return: Returns 0 on success or error on failure to read device.
  */
@@ -292,6 +311,26 @@ static int bq25792_get_state(struct bq257xx_chg *pdata, unsigned int what)
 
 		pdata->overvoltage = reg & BQ25792_REG20_OVERVOLTAGE_MASK;
 		pdata->oc_fault = reg & BQ25792_REG20_OVERCURRENT_MASK;
+	}
+
+	if (what & BQ257XX_STATE_REGULATION) {
+		u8 stat[3];
+		bool otg;
+
+		ret = regmap_bulk_read(pdata->bq->regmap,
+				       BQ25792_REG1B_CHARGER_STATUS_0, stat,
+				       ARRAY_SIZE(stat));
+		if (ret)
+			return ret;
+
+		/* In OTG mode the DPM bits report output regulation instead */
+		otg = FIELD_GET(BQ25792_REG1C_VBUS_STAT_MASK, stat[1]) ==
+		      BQ25792_VBUS_STAT_OTG;
+		pdata->iindpm_active = !otg &&
+				       (stat[0] & BQ25792_REG1B_IINDPM_STAT);
+		pdata->vindpm_active = !otg &&
+				       (stat[0] & BQ25792_REG1B_VINDPM_STAT);
+		pdata->treg_active = stat[2] & BQ25792_REG1D_TREG_STAT;
 	}
 
 	return 0;
@@ -1347,6 +1386,33 @@ static int bq257xx_get_charger_property(struct power_supply *psy,
 		val->intval = pdata->usb_type;
 		break;
 
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_REGULATION_ACTIVE:
+		ret = pdata->chip->bq257xx_get_state(pdata,
+						     BQ257XX_STATE_REGULATION);
+		if (ret)
+			return ret;
+
+		val->intval = pdata->iindpm_active;
+		break;
+
+	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_REGULATION_ACTIVE:
+		ret = pdata->chip->bq257xx_get_state(pdata,
+						     BQ257XX_STATE_REGULATION);
+		if (ret)
+			return ret;
+
+		val->intval = pdata->vindpm_active;
+		break;
+
+	case POWER_SUPPLY_PROP_THERMAL_REGULATION_ACTIVE:
+		ret = pdata->chip->bq257xx_get_state(pdata,
+						     BQ257XX_STATE_REGULATION);
+		if (ret)
+			return ret;
+
+		val->intval = pdata->treg_active;
+		break;
+
 	default:
 		return -EINVAL;
 	}
@@ -1354,18 +1420,29 @@ static int bq257xx_get_charger_property(struct power_supply *psy,
 	return ret;
 }
 
-static enum power_supply_property bq257xx_power_supply_props[] = {
-	POWER_SUPPLY_PROP_MANUFACTURER,
-	POWER_SUPPLY_PROP_STATUS,
-	POWER_SUPPLY_PROP_ONLINE,
-	POWER_SUPPLY_PROP_HEALTH,
-	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
-	POWER_SUPPLY_PROP_CURRENT_NOW,
-	POWER_SUPPLY_PROP_VOLTAGE_NOW,
-	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
-	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
-	POWER_SUPPLY_PROP_VOLTAGE_MIN,
-	POWER_SUPPLY_PROP_USB_TYPE,
+#define BQ257XX_COMMON_PROPS				\
+	POWER_SUPPLY_PROP_MANUFACTURER,			\
+	POWER_SUPPLY_PROP_STATUS,			\
+	POWER_SUPPLY_PROP_ONLINE,			\
+	POWER_SUPPLY_PROP_HEALTH,			\
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,		\
+	POWER_SUPPLY_PROP_CURRENT_NOW,			\
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,			\
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,	\
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,	\
+	POWER_SUPPLY_PROP_VOLTAGE_MIN,			\
+	POWER_SUPPLY_PROP_USB_TYPE,			\
+	POWER_SUPPLY_PROP_INPUT_CURRENT_REGULATION_ACTIVE, \
+	POWER_SUPPLY_PROP_INPUT_VOLTAGE_REGULATION_ACTIVE
+
+static const enum power_supply_property bq25703_power_supply_props[] = {
+	BQ257XX_COMMON_PROPS,
+};
+
+/* The BQ25703A has no thermal regulation, only a thermal shutdown */
+static const enum power_supply_property bq25792_power_supply_props[] = {
+	BQ257XX_COMMON_PROPS,
+	POWER_SUPPLY_PROP_THERMAL_REGULATION_ACTIVE,
 };
 
 /**
@@ -1678,6 +1755,7 @@ static int bq257xx_charger_init(struct power_supply *psy)
 	return 0;
 }
 
+/* Template for the chips, which add their own properties at probe */
 static const struct power_supply_desc bq257xx_power_supply_desc = {
 	.name = "bq257xx-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -1692,8 +1770,6 @@ static const struct power_supply_desc bq257xx_power_supply_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS) |
 		     BIT(POWER_SUPPLY_USB_TYPE_PD_SPR_AVS) |
 		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS),
-	.properties = bq257xx_power_supply_props,
-	.num_properties = ARRAY_SIZE(bq257xx_power_supply_props),
 	.get_property = bq257xx_get_charger_property,
 	.set_property = bq257xx_set_charger_property,
 	.property_is_writeable = bq257xx_property_is_writeable,
@@ -1702,6 +1778,8 @@ static const struct power_supply_desc bq257xx_power_supply_desc = {
 };
 
 static const struct bq257xx_chip_info bq25703_chip_info = {
+		.properties = bq25703_power_supply_props,
+		.num_properties = ARRAY_SIZE(bq25703_power_supply_props),
 		.default_iindpm_uA = BQ25703_IINDPM_DEFAULT_UA,
 		/* CHRG_OK is a level that follows the input presence */
 		.irq_flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
@@ -1721,6 +1799,8 @@ static const struct bq257xx_chip_info bq25703_chip_info = {
 };
 
 static const struct bq257xx_chip_info bq25792_chip_info = {
+		.properties = bq25792_power_supply_props,
+		.num_properties = ARRAY_SIZE(bq25792_power_supply_props),
 		.default_iindpm_uA = BQ25792_IINDPM_DEFAULT_UA,
 		/* INT is an active low pulse per event */
 		.irq_flags = IRQF_TRIGGER_FALLING,
@@ -1757,6 +1837,7 @@ static int bq257xx_charger_probe(struct platform_device *pdev)
 	struct bq257xx_device *bq = dev_get_drvdata(pdev->dev.parent);
 	struct bq257xx_chg *pdata;
 	struct power_supply_config psy_cfg = { };
+	struct power_supply_desc *desc;
 	int ret;
 
 	device_set_of_node_from_dev(dev, pdev->dev.parent);
@@ -1785,12 +1866,18 @@ static int bq257xx_charger_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pdata);
 
+	desc = devm_kmemdup(dev, &bq257xx_power_supply_desc, sizeof(*desc),
+			    GFP_KERNEL);
+	if (!desc)
+		return -ENOMEM;
+
+	desc->properties = pdata->chip->properties;
+	desc->num_properties = pdata->chip->num_properties;
+
 	psy_cfg.drv_data = pdata;
 	psy_cfg.fwnode = dev_fwnode(dev);
 
-	pdata->charger = devm_power_supply_register(dev,
-						    &bq257xx_power_supply_desc,
-						    &psy_cfg);
+	pdata->charger = devm_power_supply_register(dev, desc, &psy_cfg);
 	if (IS_ERR(pdata->charger))
 		return dev_err_probe(dev, PTR_ERR(pdata->charger),
 				     "Power supply register charger failed\n");
