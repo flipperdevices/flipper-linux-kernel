@@ -341,7 +341,7 @@
 	};
 
 	/* On the battery flex, read by the charger TS pin from REGN */
-	thermistor-battery {
+	thermistor_battery: thermistor-battery {
 		compatible = "murata,ncp15xh103";
 		io-channels = <&charger 3>;
 		pullup-uv = <5000000>;
@@ -1366,6 +1366,7 @@
 
 	charger: charger@6b {
 		reg = <0x6b>;
+		#cooling-cells = <2>;
 		#io-channel-cells = <1>;
 		input-current-limit-microamp = <3300000>;
 		interrupt-parent = <&gpio_expander>;
@@ -1707,6 +1708,52 @@
 		spi-cpol;
 		spi-max-frequency = <33000000>;
 		spi-rx-bus-width = <0>;
+	};
+};
+
+&thermal_zones {
+	/* Charge current down to 40% ahead of the charger's own 45C warm range */
+	battery-thermal {
+		polling-delay-passive = <5000>;
+		polling-delay = <30000>;
+		thermal-sensors = <&thermistor_battery>;
+
+		trips {
+			battery_warm0: battery-warm0 {
+				temperature = <40000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+
+			battery_warm1: battery-warm1 {
+				temperature = <42000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+
+			battery_warm2: battery-warm2 {
+				temperature = <44000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+		};
+
+		cooling-maps {
+			map0 {
+				trip = <&battery_warm0>;
+				cooling-device = <&charger 0 2>;
+			};
+
+			map1 {
+				trip = <&battery_warm1>;
+				cooling-device = <&charger 2 4>;
+			};
+
+			map2 {
+				trip = <&battery_warm2>;
+				cooling-device = <&charger 4 6>;
+			};
+		};
 	};
 };
 
