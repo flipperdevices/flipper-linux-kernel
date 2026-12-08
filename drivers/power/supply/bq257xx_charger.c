@@ -102,6 +102,8 @@ struct bq257xx_chip_info {
  * @ov_fault: charger reports over voltage fault
  * @batoc_fault: charger reports battery over current fault
  * @oc_fault: charger reports over current fault
+ * @temp_health: POWER_SUPPLY_HEALTH_* for the battery temperature range the
+ *		 charger measures, 0 if normal or not measured
  * @iindpm_active: input current regulation is active
  * @vindpm_active: input voltage regulation is active
  * @treg_active: thermal regulation is active
@@ -147,6 +149,7 @@ struct bq257xx_chg {
 	bool ov_fault;
 	bool batoc_fault;
 	bool oc_fault;
+	int temp_health;
 	bool iindpm_active;
 	bool vindpm_active;
 	bool treg_active;
@@ -311,6 +314,22 @@ static int bq25792_get_state(struct bq257xx_chg *pdata, unsigned int what)
 
 		pdata->overvoltage = reg & BQ25792_REG20_OVERVOLTAGE_MASK;
 		pdata->oc_fault = reg & BQ25792_REG20_OVERCURRENT_MASK;
+
+		ret = regmap_read(pdata->bq->regmap,
+				  BQ25792_REG1F_CHARGER_STATUS_4, &reg);
+		if (ret)
+			return ret;
+
+		if (reg & BQ25792_REG1F_TS_HOT_STAT)
+			pdata->temp_health = POWER_SUPPLY_HEALTH_HOT;
+		else if (reg & BQ25792_REG1F_TS_COLD_STAT)
+			pdata->temp_health = POWER_SUPPLY_HEALTH_COLD;
+		else if (reg & BQ25792_REG1F_TS_WARM_STAT)
+			pdata->temp_health = POWER_SUPPLY_HEALTH_WARM;
+		else if (reg & BQ25792_REG1F_TS_COOL_STAT)
+			pdata->temp_health = POWER_SUPPLY_HEALTH_COOL;
+		else
+			pdata->temp_health = 0;
 	}
 
 	if (what & BQ257XX_STATE_REGULATION) {
@@ -1205,6 +1224,8 @@ static int bq257xx_health(struct bq257xx_chg *pdata)
 		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 	if (pdata->oc_fault)
 		return POWER_SUPPLY_HEALTH_OVERCURRENT;
+	if (pdata->temp_health)
+		return pdata->temp_health;
 	return POWER_SUPPLY_HEALTH_GOOD;
 }
 
