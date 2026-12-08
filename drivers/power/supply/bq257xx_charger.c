@@ -7,6 +7,7 @@
 #include <linux/bitfield.h>
 #include <linux/byteorder/generic.h>
 #include <linux/i2c.h>
+#include <linux/iio/iio.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/bq257xx.h>
 #include <linux/mutex.h>
@@ -39,9 +40,28 @@ struct bq257xx_chg;
 #define BQ25792_WDT_KICK_MS	250
 
 /**
+ * struct bq257xx_adc - an ADC channel
+ * @reg: result register
+ * @is_signed: the result is in two's complement
+ * @scale: mV, mA or millidegrees Celsius per LSB, as a fraction
+ * @offset: LSBs to add to the result before scaling
+ * @label: what the channel measures
+ */
+struct bq257xx_adc {
+	unsigned int reg;
+	bool is_signed;
+	int scale[2];
+	int offset;
+	const char *label;
+};
+
+/**
  * struct bq257xx_chip_info - chip specific routines
  * @properties: power supply properties the chip reports
  * @num_properties: number of entries in @properties
+ * @adc_channels: ADC channels the chip offers, in the order of their DT index
+ * @adc: how to read and scale each of @adc_channels
+ * @num_adc_channels: number of entries in @adc_channels and @adc
  * @default_iindpm_uA: default input current limit in microamps
  * @irq_flags: interrupt trigger type
  * @reapply_limits: input changes reset the limits, so program them on each
@@ -60,6 +80,7 @@ struct bq257xx_chg;
  * @bq257xx_get_cur: get battery current from ADC (in uA)
  * @bq257xx_get_vbat: get battery voltage from ADC (in uV)
  * @bq257xx_get_min_vsys: get minimum system voltage (in uV)
+ * @bq257xx_read_adc: read the raw value of an ADC channel
  * @bq257xx_wdt_kick: optional, reset the device watchdog, which hw_init
  *		      starts; returns 1 if it had expired and reset the device
  * @bq257xx_wdt_stop: stop the device watchdog, with bq257xx_wdt_kick
@@ -67,6 +88,9 @@ struct bq257xx_chg;
 struct bq257xx_chip_info {
 	const enum power_supply_property *properties;
 	size_t num_properties;
+	const struct iio_chan_spec *adc_channels;
+	const struct bq257xx_adc *adc;
+	unsigned int num_adc_channels;
 	int default_iindpm_uA;
 	unsigned long irq_flags;
 	bool reapply_limits;
@@ -83,6 +107,8 @@ struct bq257xx_chip_info {
 	int (*bq257xx_get_cur)(struct bq257xx_chg *pdata, int *intval);
 	int (*bq257xx_get_vbat)(struct bq257xx_chg *pdata, int *intval);
 	int (*bq257xx_get_min_vsys)(struct bq257xx_chg *pdata, int *intval);
+	int (*bq257xx_read_adc)(struct bq257xx_chg *pdata,
+				const struct bq257xx_adc *adc, int *raw);
 	int (*bq257xx_wdt_kick)(struct bq257xx_chg *pdata);
 	int (*bq257xx_wdt_stop)(struct bq257xx_chg *pdata);
 };
@@ -863,6 +889,53 @@ static int bq25792_get_vbat(struct bq257xx_chg *pdata, int *intval)
 	*intval = reg * BQ25792_ADCVSYSVBAT_STEP_UV;
 
 	return ret;
+}
+
+/**
+ * bq25703_read_adc() - Read the raw value of an ADC channel
+ * @pdata: driver platform data
+ * @adc: the channel
+ * @raw: pointer to store the raw value
+ *
+ * Return: Returns 0 on success or error on failure to read.
+ */
+static int bq25703_read_adc(struct bq257xx_chg *pdata,
+			    const struct bq257xx_adc *adc, int *raw)
+{
+	unsigned int reg;
+	int ret;
+
+	ret = regmap_read(pdata->bq->regmap, adc->reg, &reg);
+	if (ret)
+		return ret;
+
+	/* Each register holds two results, with the channel's in the upper byte */
+	*raw = FIELD_GET(GENMASK(15, 8), reg);
+
+	return 0;
+}
+
+/**
+ * bq25792_read_adc() - Read the raw value of an ADC channel
+ * @pdata: driver platform data
+ * @adc: the channel
+ * @raw: pointer to store the raw value
+ *
+ * Return: Returns 0 on success or error on failure to read.
+ */
+static int bq25792_read_adc(struct bq257xx_chg *pdata,
+			    const struct bq257xx_adc *adc, int *raw)
+{
+	u16 reg;
+	int ret;
+
+	ret = bq25792_read16(pdata, adc->reg, &reg);
+	if (ret)
+		return ret;
+
+	*raw = adc->is_signed ? (s16)reg : reg;
+
+	return 0;
 }
 
 /**
@@ -1776,6 +1849,111 @@ static int bq257xx_charger_init(struct power_supply *psy)
 	return 0;
 }
 
+#define BQ257XX_ADC_CHAN(_index, _type)				\
+	{							\
+		.type = (_type),				\
+		.indexed = 1,					\
+		.channel = (_index),				\
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |	\
+				      BIT(IIO_CHAN_INFO_SCALE) | \
+				      BIT(IIO_CHAN_INFO_OFFSET), \
+	}
+
+/* By the index in the binding, the BQ25703A having only the first three */
+static const struct iio_chan_spec bq257xx_adc_channels[] = {
+	BQ257XX_ADC_CHAN(0, IIO_VOLTAGE),
+	BQ257XX_ADC_CHAN(1, IIO_CURRENT),
+	BQ257XX_ADC_CHAN(2, IIO_VOLTAGE),
+	BQ257XX_ADC_CHAN(3, IIO_VOLTAGE),
+	BQ257XX_ADC_CHAN(4, IIO_TEMP),
+};
+
+static const struct bq257xx_adc bq25703_adc[] = {
+	{
+		.reg = BQ25703_ADCVBUSPSYS,
+		.scale = { BQ25703_ADCVBUS_STEP_UV, 1000 },
+		.offset = BQ25703_ADCVBUS_OFFSET_UV / BQ25703_ADCVBUS_STEP_UV,
+		.label = "vbus",
+	}, {
+		.reg = BQ25703_ADCIINCMPIN,
+		.scale = { BQ25703_ADCIINCMPIN_STEP, 1000 },
+		.label = "ibus",
+	}, {
+		.reg = BQ25703_ADCVSYSVBAT,
+		.scale = { BQ25703_ADCVSYSVBAT_STEP, 1000 },
+		.offset = BQ25703_ADCVSYSVBAT_OFFSET_UV /
+			  BQ25703_ADCVSYSVBAT_STEP,
+		.label = "vsys",
+	},
+};
+
+static const struct bq257xx_adc bq25792_adc[] = {
+	{
+		.reg = BQ25792_REG35_VBUS_ADC,
+		.scale = { BQ25792_ADCVBUS_STEP_UV, 1000 },
+		.label = "vbus",
+	}, {
+		.reg = BQ25792_REG31_IBUS_ADC,
+		.is_signed = true,
+		.scale = { BQ25792_ADCIBUS_STEP_UA, 1000 },
+		.label = "ibus",
+	}, {
+		.reg = BQ25792_REG3D_VSYS_ADC,
+		.scale = { BQ25792_ADCVSYSVBAT_STEP_UV, 1000 },
+		.label = "vsys",
+	}, {
+		/* A fraction of REGN, reported as the voltage at a 5V REGN */
+		.reg = BQ25792_REG3F_TS_ADC,
+		.scale = { BQ25792_ADCTS_REGN_MV, BQ25792_ADCTS_FULL_SCALE },
+		.label = "ts",
+	}, {
+		.reg = BQ25792_REG41_TDIE_ADC,
+		.is_signed = true,
+		.scale = { BQ25792_ADCTDIE_STEP_MILLICELSIUS, 1 },
+		.label = "tdie",
+	},
+};
+
+static int bq257xx_adc_read_raw(struct iio_dev *indio_dev,
+				struct iio_chan_spec const *chan,
+				int *val, int *val2, long mask)
+{
+	struct bq257xx_chg *pdata = iio_device_get_drvdata(indio_dev);
+	const struct bq257xx_adc *adc = &pdata->chip->adc[chan->channel];
+	int ret;
+
+	switch (mask) {
+	case IIO_CHAN_INFO_RAW:
+		ret = pdata->chip->bq257xx_read_adc(pdata, adc, val);
+		return ret ?: IIO_VAL_INT;
+
+	case IIO_CHAN_INFO_SCALE:
+		*val = adc->scale[0];
+		*val2 = adc->scale[1];
+		return IIO_VAL_FRACTIONAL;
+
+	case IIO_CHAN_INFO_OFFSET:
+		*val = adc->offset;
+		return IIO_VAL_INT;
+
+	default:
+		return -EINVAL;
+	}
+}
+
+static int bq257xx_adc_read_label(struct iio_dev *indio_dev,
+				  struct iio_chan_spec const *chan, char *label)
+{
+	struct bq257xx_chg *pdata = iio_device_get_drvdata(indio_dev);
+
+	return sysfs_emit(label, "%s\n", pdata->chip->adc[chan->channel].label);
+}
+
+static const struct iio_info bq257xx_adc_info = {
+	.read_raw = bq257xx_adc_read_raw,
+	.read_label = bq257xx_adc_read_label,
+};
+
 /* Template for the chips, which add their own properties at probe */
 static const struct power_supply_desc bq257xx_power_supply_desc = {
 	.name = "bq257xx-charger",
@@ -1801,6 +1979,9 @@ static const struct power_supply_desc bq257xx_power_supply_desc = {
 static const struct bq257xx_chip_info bq25703_chip_info = {
 		.properties = bq25703_power_supply_props,
 		.num_properties = ARRAY_SIZE(bq25703_power_supply_props),
+		.adc_channels = bq257xx_adc_channels,
+		.adc = bq25703_adc,
+		.num_adc_channels = ARRAY_SIZE(bq25703_adc),
 		.default_iindpm_uA = BQ25703_IINDPM_DEFAULT_UA,
 		/* CHRG_OK is a level that follows the input presence */
 		.irq_flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
@@ -1817,11 +1998,15 @@ static const struct bq257xx_chip_info bq25703_chip_info = {
 		.bq257xx_get_cur = &bq25703_get_cur,
 		.bq257xx_get_vbat = &bq25703_get_vbat,
 		.bq257xx_get_min_vsys = &bq25703_get_min_vsys,
+		.bq257xx_read_adc = &bq25703_read_adc,
 };
 
 static const struct bq257xx_chip_info bq25792_chip_info = {
 		.properties = bq25792_power_supply_props,
 		.num_properties = ARRAY_SIZE(bq25792_power_supply_props),
+		.adc_channels = bq257xx_adc_channels,
+		.adc = bq25792_adc,
+		.num_adc_channels = ARRAY_SIZE(bq25792_adc),
 		.default_iindpm_uA = BQ25792_IINDPM_DEFAULT_UA,
 		/* INT is an active low pulse per event */
 		.irq_flags = IRQF_TRIGGER_FALLING,
@@ -1838,6 +2023,7 @@ static const struct bq257xx_chip_info bq25792_chip_info = {
 		.bq257xx_get_cur = &bq25792_get_cur,
 		.bq257xx_get_vbat = &bq25792_get_vbat,
 		.bq257xx_get_min_vsys = &bq25792_get_min_vsys,
+		.bq257xx_read_adc = &bq25792_read_adc,
 		.bq257xx_wdt_kick = &bq25792_wdt_kick,
 		.bq257xx_wdt_stop = &bq25792_wdt_stop,
 };
@@ -1859,6 +2045,7 @@ static int bq257xx_charger_probe(struct platform_device *pdev)
 	struct bq257xx_chg *pdata;
 	struct power_supply_config psy_cfg = { };
 	struct power_supply_desc *desc;
+	struct iio_dev *indio_dev;
 	int ret;
 
 	device_set_of_node_from_dev(dev, pdev->dev.parent);
@@ -1915,6 +2102,21 @@ static int bq257xx_charger_probe(struct platform_device *pdev)
 			return ret;
 		queue_delayed_work(system_highpri_wq, &pdata->wdt_work, 0);
 	}
+
+	indio_dev = devm_iio_device_alloc(dev, 0);
+	if (!indio_dev)
+		return -ENOMEM;
+
+	indio_dev->name = bq->client->name;
+	indio_dev->info = &bq257xx_adc_info;
+	indio_dev->modes = INDIO_DIRECT_MODE;
+	indio_dev->channels = pdata->chip->adc_channels;
+	indio_dev->num_channels = pdata->chip->num_adc_channels;
+	iio_device_set_drvdata(indio_dev, pdata);
+
+	ret = devm_iio_device_register(dev, indio_dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot register the ADC\n");
 
 	if (bq->client->irq) {
 		return devm_request_threaded_irq(dev, bq->client->irq, NULL,
