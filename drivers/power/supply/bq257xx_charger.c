@@ -16,6 +16,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 #include <linux/workqueue.h>
 
 /* Forward declaration of driver data. */
@@ -32,6 +33,9 @@ struct bq257xx_chg;
 
 /* Input current available from a USB 2.0 port without negotiation */
 #define BQ257XX_USB_DEFAULT_UA	500000
+
+/* Cooling states, each taking a tenth off the battery's max charging current */
+#define BQ257XX_COOLING_STATES	10
 
 /*
  * Kick the 1s BQ25792 watchdog four times per period, so that traffic on the
@@ -137,7 +141,8 @@ struct bq257xx_chip_info {
  * @treg_active: thermal regulation is active
  * @usb_type: USB type reported from parent power supply
  * @supplied: Status of parent power supply
- * @lock: protects the device state, notified_* and iindpm_* fields
+ * @lock: protects the device state, notified_*, iindpm_*, ichg_target and
+ *	  cooling_state fields
  * @notified_status: status last reported to userspace
  * @notified_health: health last reported to userspace
  * @notified_online: online state last reported to userspace
@@ -152,6 +157,8 @@ struct bq257xx_chip_info {
  * @ichg_max: maximum charge current (uA)
  * @vsys_min: minimum system voltage (uV)
  * @ichg_target: charge current set by userspace, 0 if none (uA)
+ * @cooling_state: thermal throttling of the charge current, in tenths of
+ *		   @ichg_max taken off
  * @vbatreg_target: charge voltage set by userspace, 0 if none (uV)
  * @temp_charge_min: no charging below this battery temperature (C)
  * @temp_charge_max: no charging above this battery temperature (C)
@@ -198,6 +205,7 @@ struct bq257xx_chg {
 	u32 ichg_max;
 	u32 vsys_min;
 	int ichg_target;
+	unsigned long cooling_state;
 	int vbatreg_target;
 	int temp_charge_min;
 	int temp_charge_max;
@@ -255,6 +263,30 @@ static int bq25792_write16(struct bq257xx_chg *pdata, unsigned int reg, u16 val)
 		return ret;
 
 	return 0;
+}
+
+/**
+ * bq257xx_apply_ichg() - Program the charge current
+ * @pdata: driver platform data
+ *
+ * Program the charge current set by userspace, or the (throttled) battery
+ * maximum, whichever is lower.
+ *
+ * Return: Returns 0 on success or error on failure to write.
+ */
+static int bq257xx_apply_ichg(struct bq257xx_chg *pdata)
+{
+	u32 throttled;
+	int ichg;
+
+	guard(mutex)(&pdata->lock);
+
+	throttled = div_u64((u64)pdata->ichg_max *
+			    (BQ257XX_COOLING_STATES - pdata->cooling_state),
+			    BQ257XX_COOLING_STATES);
+	ichg = min_t(u32, pdata->ichg_target ?: pdata->ichg_max, throttled);
+
+	return pdata->chip->bq257xx_set_ichg(pdata, ichg);
 }
 
 /**
@@ -978,7 +1010,7 @@ static int bq25703_hw_init(struct bq257xx_chg *pdata)
 			   FIELD_PREP(BQ25703_WDTMR_ADJ_MASK,
 			   BQ25703_WDTMR_DISABLE));
 
-	ret = pdata->chip->bq257xx_set_ichg(pdata, pdata->ichg_max);
+	ret = bq257xx_apply_ichg(pdata);
 	if (ret)
 		return ret;
 
@@ -1179,8 +1211,7 @@ static int bq25792_hw_init(struct bq257xx_chg *pdata)
 	if (ret)
 		return ret;
 
-	ret = pdata->chip->bq257xx_set_ichg(pdata,
-					    pdata->ichg_target ?: pdata->ichg_max);
+	ret = bq257xx_apply_ichg(pdata);
 	if (ret)
 		return ret;
 
@@ -1410,11 +1441,20 @@ static int bq257xx_set_charger_property(struct power_supply *psy,
 			pdata->vbatreg_target = val->intval;
 		return ret;
 
-	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
-		ret = pdata->chip->bq257xx_set_ichg(pdata, val->intval);
-		if (!ret)
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX: {
+		int old;
+
+		scoped_guard(mutex, &pdata->lock) {
+			old = pdata->ichg_target;
 			pdata->ichg_target = val->intval;
+		}
+		ret = bq257xx_apply_ichg(pdata);
+		if (ret) {
+			scoped_guard(mutex, &pdata->lock)
+				pdata->ichg_target = old;
+		}
 		return ret;
+	}
 
 	default:
 		break;
@@ -1714,7 +1754,7 @@ static void bq257xx_external_power_changed(struct power_supply *psy)
 		goto out;
 
 	if (pdata->chip->reapply_limits) {
-		pdata->chip->bq257xx_set_ichg(pdata, pdata->ichg_max);
+		bq257xx_apply_ichg(pdata);
 		pdata->chip->bq257xx_set_vbatreg(pdata, pdata->vbat_max);
 	}
 
@@ -1993,6 +2033,43 @@ static const struct iio_info bq257xx_adc_info = {
 	.read_label = bq257xx_adc_read_label,
 };
 
+static int bq257xx_cooling_get_max_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	*state = BQ257XX_COOLING_STATES;
+	return 0;
+}
+
+static int bq257xx_cooling_get_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	struct bq257xx_chg *pdata = cdev->devdata;
+
+	guard(mutex)(&pdata->lock);
+	*state = pdata->cooling_state;
+	return 0;
+}
+
+static int bq257xx_cooling_set_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long state)
+{
+	struct bq257xx_chg *pdata = cdev->devdata;
+
+	if (state > BQ257XX_COOLING_STATES)
+		return -EINVAL;
+
+	scoped_guard(mutex, &pdata->lock)
+		pdata->cooling_state = state;
+
+	return bq257xx_apply_ichg(pdata);
+}
+
+static const struct thermal_cooling_device_ops bq257xx_cooling_ops = {
+	.get_max_state = bq257xx_cooling_get_max_state,
+	.get_cur_state = bq257xx_cooling_get_cur_state,
+	.set_cur_state = bq257xx_cooling_set_cur_state,
+};
+
 /* Template for the chips, which add their own properties at probe */
 static const struct power_supply_desc bq257xx_power_supply_desc = {
 	.name = "bq257xx-charger",
@@ -2157,6 +2234,16 @@ static int bq257xx_charger_probe(struct platform_device *pdev)
 	ret = devm_iio_device_register(dev, indio_dev);
 	if (ret)
 		return dev_err_probe(dev, ret, "Cannot register the ADC\n");
+
+	/* Charging works without thermal throttling, so carry on without it */
+	if (device_property_present(dev, "#cooling-cells")) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(dev, 0, "bq257xx-charger",
+							       pdata, &bq257xx_cooling_ops);
+		if (IS_ERR(cdev))
+			dev_warn(dev, "Cannot register as a cooling device: %pe\n", cdev);
+	}
 
 	if (bq->client->irq) {
 		return devm_request_threaded_irq(dev, bq->client->irq, NULL,
