@@ -49,6 +49,13 @@
 		};
 	};
 
+	/* Charger input, system voltage and die temperature */
+	iio-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&charger 0>, <&charger 1>, <&charger 2>,
+			      <&charger 4>;
+	};
+
 	leds {
 		compatible = "gpio-leds";
 		pinctrl-0 = <&led_cd2>, <&led_cd3>;
@@ -331,6 +338,16 @@
 			sound-dai = <&nau8822>;
 			system-clock-frequency = <12288000>;
 		};
+	};
+
+	/* On the battery flex, read by the charger TS pin from REGN */
+	thermistor-battery {
+		compatible = "murata,ncp15xh103";
+		io-channels = <&charger 3>;
+		pullup-uv = <5000000>;
+		pullup-ohm = <5230>;
+		pulldown-ohm = <31600>;
+		#thermal-sensor-cells = <0>;
 	};
 
 	typea_up_con: usb-a-connector {
@@ -1349,6 +1366,7 @@
 
 	charger: charger@6b {
 		reg = <0x6b>;
+		#io-channel-cells = <1>;
 		input-current-limit-microamp = <3300000>;
 		interrupt-parent = <&gpio_expander>;
 		interrupts = <2 IRQ_TYPE_EDGE_FALLING>;
