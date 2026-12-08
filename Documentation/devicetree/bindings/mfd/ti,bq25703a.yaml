@@ -33,6 +33,12 @@ properties:
   interrupts:
     maxItems: 1
 
+  "#cooling-cells":
+    const: 2
+    description:
+      Throttles the charge current in 10 steps of a tenth of the battery's
+      constant-charge-current-max each.
+
   "#io-channel-cells":
     const: 1
     description: |
@@ -169,6 +175,7 @@ examples:
             input-current-limit-microamp = <5000000>;
             interrupt-parent = <&gpio0>;
             interrupts = <RK_PD5 IRQ_TYPE_LEVEL_LOW>;
+            #cooling-cells = <2>;
             #io-channel-cells = <1>;
             monitored-battery = <&battery>;
             power-supplies = <&fusb302>;
