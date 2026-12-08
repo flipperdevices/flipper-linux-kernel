@@ -172,6 +172,14 @@ INPUT_VOLTAGE_LIMIT
 INPUT_POWER_LIMIT
   input power limit programmed by charger. Indicates
   the power limit from a charging source.
+INPUT_CURRENT_REGULATION_ACTIVE
+  1 while the charger holds its input current at its input current limit.
+INPUT_VOLTAGE_REGULATION_ACTIVE
+  1 while the charger reduces its input current to keep the input voltage
+  above its minimum.
+THERMAL_REGULATION_ACTIVE
+  1 while the charger reduces its power to hold its die temperature at its
+  thermal regulation threshold.
 
 CHARGE_CONTROL_LIMIT
   current charge control limit setting
