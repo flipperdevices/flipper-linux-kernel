@@ -33,6 +33,16 @@ properties:
   interrupts:
     maxItems: 1
 
+  "#io-channel-cells":
+    const: 1
+    description: |
+      The ADC channels, by index:
+        0: VBUS voltage
+        1: input current
+        2: system voltage
+        3: TS pin voltage, scaled to a 5V REGN (ti,bq25792 only)
+        4: die temperature (ti,bq25792 only)
+
   monitored-battery:
     description:
       A minimum of constant-charge-current-max-microamp,
@@ -159,6 +169,7 @@ examples:
             input-current-limit-microamp = <5000000>;
             interrupt-parent = <&gpio0>;
             interrupts = <RK_PD5 IRQ_TYPE_LEVEL_LOW>;
+            #io-channel-cells = <1>;
             monitored-battery = <&battery>;
             power-supplies = <&fusb302>;
 
