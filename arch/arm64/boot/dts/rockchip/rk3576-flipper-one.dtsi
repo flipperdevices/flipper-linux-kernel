@@ -994,7 +994,7 @@
 			capabilities {
 				/* vSafe5V only */
 				caps-0 {
-					op-sink-microwatt = <30000000>;
+					op-sink-microwatt = <15000000>;
 					sink-pdos = <PDO_FIXED(5000, 3000,
 							       PDO_FIXED_DUAL_ROLE |
 							       PDO_FIXED_HIGHER_CAP |
@@ -1011,7 +1011,7 @@
 
 				/* Up to 18W, which the battery sustains until empty */
 				caps-1 {
-					op-sink-microwatt = <30000000>;
+					op-sink-microwatt = <15000000>;
 					sink-pdos = <PDO_FIXED(5000, 3000,
 							       PDO_FIXED_DUAL_ROLE |
 							       PDO_FIXED_HIGHER_CAP |
@@ -1033,7 +1033,7 @@
 
 				/* 27W, until the battery overheats in about 20 minutes */
 				caps-2 {
-					op-sink-microwatt = <30000000>;
+					op-sink-microwatt = <15000000>;
 					sink-pdos = <PDO_FIXED(5000, 3000,
 							       PDO_FIXED_DUAL_ROLE |
 							       PDO_FIXED_HIGHER_CAP |
@@ -1051,6 +1051,53 @@
 						       PDO_FIXED(15000, 1800, 0)
 						       PDO_FIXED(20000, 1350, 0)
 						       PDO_VAR(5000, 20000, 1350)>;
+				};
+
+				/*
+				 * Charging only, from fixed supplies up to 15V, 12V
+				 * and 9V: a source that offers more is held to a lower
+				 * voltage, at which the charger loses less power
+				 */
+				caps-3 {
+					op-sink-microwatt = <15000000>;
+					sink-pdos = <PDO_FIXED(5000, 3000,
+							       PDO_FIXED_DUAL_ROLE |
+							       PDO_FIXED_HIGHER_CAP |
+							       PDO_FIXED_USB_COMM |
+							       PDO_FIXED_DATA_SWAP)
+						     PDO_VAR(3600, 15000, 3300)>;
+					source-pdos = <PDO_FIXED(5000, 3000,
+								 PDO_FIXED_DUAL_ROLE |
+								 PDO_FIXED_USB_COMM |
+								 PDO_FIXED_DATA_SWAP)>;
+				};
+
+				caps-4 {
+					op-sink-microwatt = <15000000>;
+					sink-pdos = <PDO_FIXED(5000, 3000,
+							       PDO_FIXED_DUAL_ROLE |
+							       PDO_FIXED_HIGHER_CAP |
+							       PDO_FIXED_USB_COMM |
+							       PDO_FIXED_DATA_SWAP)
+						     PDO_VAR(3600, 12000, 3300)>;
+					source-pdos = <PDO_FIXED(5000, 3000,
+								 PDO_FIXED_DUAL_ROLE |
+								 PDO_FIXED_USB_COMM |
+								 PDO_FIXED_DATA_SWAP)>;
+				};
+
+				caps-5 {
+					op-sink-microwatt = <15000000>;
+					sink-pdos = <PDO_FIXED(5000, 3000,
+							       PDO_FIXED_DUAL_ROLE |
+							       PDO_FIXED_HIGHER_CAP |
+							       PDO_FIXED_USB_COMM |
+							       PDO_FIXED_DATA_SWAP)
+						     PDO_VAR(3600, 9000, 3300)>;
+					source-pdos = <PDO_FIXED(5000, 3000,
+								 PDO_FIXED_DUAL_ROLE |
+								 PDO_FIXED_USB_COMM |
+								 PDO_FIXED_DATA_SWAP)>;
 				};
 			};
 
