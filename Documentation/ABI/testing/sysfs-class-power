@@ -668,6 +668,80 @@ Description:
 
 		Valid values: Represented in microwatts
 
+What:		/sys/class/power_supply/<supply_name>/input_current_regulation_active
+Date:		December 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		Reports whether the charger is holding its input current at the
+		input current limit, drawing less from the source than it needs
+		to charge at the programmed rate. This may be the limit in
+		input_current_limit or one the charger set by itself, e.g. from
+		input source detection.
+
+		A policy for an adjustable source, such as USB PD PPS, can raise
+		the source voltage to deliver the same power at a lower current.
+
+		This reflects a regulation loop that may start and stop many
+		times per second. It is sampled when read, and its changes need
+		not raise uevents.
+
+		Access: Read
+
+		Valid values:
+
+			== ============================
+			0: Not regulating input current
+			1: Regulating input current
+			== ============================
+
+What:		/sys/class/power_supply/<supply_name>/input_voltage_regulation_active
+Date:		December 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		Reports whether the charger is reducing its input current to
+		keep the input voltage from falling below its minimum, because
+		the source or the cable cannot sustain the current drawn.
+
+		A policy for an adjustable source can raise the source voltage
+		or reduce the current drawn. A persistent condition with a fixed
+		source points to a weak source or a lossy cable.
+
+		This reflects a regulation loop that may start and stop many
+		times per second. It is sampled when read, and its changes need
+		not raise uevents.
+
+		Access: Read
+
+		Valid values:
+
+			== ============================
+			0: Not regulating input voltage
+			1: Regulating input voltage
+			== ============================
+
+What:		/sys/class/power_supply/<supply_name>/thermal_regulation_active
+Date:		December 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		Reports whether the charger is reducing its own power to hold
+		its die temperature at its thermal regulation threshold.
+
+		A policy can lower the input or charge power, or reduce other
+		heat sources nearby, to take the charger out of regulation.
+
+		This reflects a regulation loop that may start and stop many
+		times per second. It is sampled when read, and its changes need
+		not raise uevents.
+
+		Access: Read
+
+		Valid values:
+
+			== ===================================
+			0: Not regulating its temperature
+			1: Regulating its temperature
+			== ===================================
+
 What:		/sys/class/power_supply/<supply_name>/online,
 Date:		May 2007
 Contact:	linux-pm@vger.kernel.org
