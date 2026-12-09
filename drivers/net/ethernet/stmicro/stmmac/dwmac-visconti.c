@@ -261,6 +261,7 @@ MODULE_DEVICE_TABLE(of, visconti_eth_dwmac_match);
 static struct platform_driver visconti_eth_dwmac_driver = {
 	.probe  = visconti_eth_dwmac_probe,
 	.remove = visconti_eth_dwmac_remove,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name           = "visconti-eth-dwmac",
 		.of_match_table = visconti_eth_dwmac_match,

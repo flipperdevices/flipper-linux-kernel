@@ -146,6 +146,7 @@ MODULE_DEVICE_TABLE(of, sun55i_gmac200_match);
 
 static struct platform_driver sun55i_gmac200_driver = {
 	.probe  = sun55i_gmac200_probe,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name           = "dwmac-sun55i",
 		.pm		= &stmmac_pltfr_pm_ops,

@@ -226,6 +226,7 @@ MODULE_DEVICE_TABLE(of, renesas_gbeth_match);
 
 static struct platform_driver renesas_gbeth_driver = {
 	.probe  = renesas_gbeth_probe,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name		= "renesas-gbeth",
 		.pm		= &stmmac_pltfr_pm_ops,

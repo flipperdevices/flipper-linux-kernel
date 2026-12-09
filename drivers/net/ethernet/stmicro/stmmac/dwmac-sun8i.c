@@ -1279,6 +1279,7 @@ static void sun8i_dwmac_shutdown(struct platform_device *pdev)
 	struct stmmac_priv *priv = netdev_priv(ndev);
 	struct sunxi_priv_data *gmac = priv->plat->bsp_priv;
 
+	stmmac_pltfr_shutdown(pdev);
 	sun8i_dwmac_exit(&pdev->dev, gmac);
 }
 

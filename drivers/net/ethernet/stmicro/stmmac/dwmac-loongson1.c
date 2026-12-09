@@ -228,6 +228,7 @@ MODULE_DEVICE_TABLE(of, ls1x_dwmac_match);
 
 static struct platform_driver ls1x_dwmac_driver = {
 	.probe = ls1x_dwmac_probe,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name = "loongson1-dwmac",
 		.of_match_table = ls1x_dwmac_match,

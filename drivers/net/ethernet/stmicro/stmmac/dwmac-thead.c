@@ -272,6 +272,7 @@ MODULE_DEVICE_TABLE(of, thead_dwmac_match);
 
 static struct platform_driver thead_dwmac_driver = {
 	.probe = thead_dwmac_probe,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name = "thead-dwmac",
 		.pm = &stmmac_pltfr_pm_ops,

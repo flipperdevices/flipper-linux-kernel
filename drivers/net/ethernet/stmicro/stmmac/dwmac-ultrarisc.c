@@ -40,6 +40,7 @@ MODULE_DEVICE_TABLE(of, ultrarisc_dwmac_match);
 
 static struct platform_driver ultrarisc_dwmac_driver = {
 	.probe = ultrarisc_dwmac_probe,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name = "ultrarisc-dwmac",
 		.pm = &stmmac_pltfr_pm_ops,

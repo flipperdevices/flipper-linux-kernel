@@ -216,6 +216,7 @@ MODULE_DEVICE_TABLE(of, spacemit_dwmac_match);
 static struct platform_driver spacemit_dwmac_driver = {
 	.probe  = spacemit_dwmac_probe,
 	.remove = stmmac_pltfr_remove,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name = "spacemit-dwmac",
 		.pm = &stmmac_pltfr_pm_ops,

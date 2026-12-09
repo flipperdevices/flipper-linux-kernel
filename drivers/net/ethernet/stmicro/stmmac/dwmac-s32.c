@@ -222,6 +222,7 @@ MODULE_DEVICE_TABLE(of, s32_dwmac_match);
 static struct platform_driver s32_dwmac_driver = {
 	.probe = s32_dwmac_probe,
 	.remove = stmmac_pltfr_remove,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name = "s32-dwmac",
 		.pm = &stmmac_pltfr_pm_ops,

@@ -350,6 +350,7 @@ MODULE_DEVICE_TABLE(of, eic7700_dwmac_match);
 
 static struct platform_driver eic7700_dwmac_driver = {
 	.probe  = eic7700_dwmac_probe,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name           = "eic7700-eth-dwmac",
 		.pm             = &stmmac_pltfr_pm_ops,

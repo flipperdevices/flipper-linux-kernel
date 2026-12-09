@@ -75,6 +75,7 @@ MODULE_DEVICE_TABLE(of, sophgo_dwmac_match);
 static struct platform_driver sophgo_dwmac_driver = {
 	.probe  = sophgo_dwmac_probe,
 	.remove = stmmac_pltfr_remove,
+	.shutdown = stmmac_pltfr_shutdown,
 	.driver = {
 		.name = "sophgo-dwmac",
 		.pm = &stmmac_pltfr_pm_ops,
