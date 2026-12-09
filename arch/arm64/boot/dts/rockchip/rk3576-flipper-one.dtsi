@@ -1712,7 +1712,11 @@
 };
 
 &thermal_zones {
-	/* Charge current down to 40% ahead of the charger's own 45C warm range */
+	/*
+	 * Charge current down by a tenth per degree from 40C, to half at 44C,
+	 * ahead of the charger's own 45C warm range. One fixed state per trip,
+	 * so that only crossing a trip changes it, not the sensor's noise.
+	 */
 	battery-thermal {
 		polling-delay-passive = <5000>;
 		polling-delay = <30000>;
@@ -1726,12 +1730,24 @@
 			};
 
 			battery_warm1: battery-warm1 {
-				temperature = <42000>;
+				temperature = <41000>;
 				hysteresis = <1000>;
 				type = "passive";
 			};
 
 			battery_warm2: battery-warm2 {
+				temperature = <42000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+
+			battery_warm3: battery-warm3 {
+				temperature = <43000>;
+				hysteresis = <1000>;
+				type = "passive";
+			};
+
+			battery_warm4: battery-warm4 {
 				temperature = <44000>;
 				hysteresis = <1000>;
 				type = "passive";
@@ -1741,17 +1757,27 @@
 		cooling-maps {
 			map0 {
 				trip = <&battery_warm0>;
-				cooling-device = <&charger 0 2>;
+				cooling-device = <&charger 1 1>;
 			};
 
 			map1 {
 				trip = <&battery_warm1>;
-				cooling-device = <&charger 2 4>;
+				cooling-device = <&charger 2 2>;
 			};
 
 			map2 {
 				trip = <&battery_warm2>;
-				cooling-device = <&charger 4 6>;
+				cooling-device = <&charger 3 3>;
+			};
+
+			map3 {
+				trip = <&battery_warm3>;
+				cooling-device = <&charger 4 4>;
+			};
+
+			map4 {
+				trip = <&battery_warm4>;
+				cooling-device = <&charger 5 5>;
 			};
 		};
 	};
