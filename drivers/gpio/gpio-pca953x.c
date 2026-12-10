@@ -24,6 +24,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
@@ -232,6 +233,7 @@ struct pca953x_chip {
 	DECLARE_BITMAP(irq_trig_fall, MAX_LINE);
 	DECLARE_BITMAP(irq_trig_level_high, MAX_LINE);
 	DECLARE_BITMAP(irq_trig_level_low, MAX_LINE);
+	DECLARE_BITMAP(irq_level_active, MAX_LINE);
 	bool irq_level_recheck;
 #endif
 	bool suspended __guarded_by(&i2c_lock);
@@ -1141,6 +1143,7 @@ static void pca953x_irq_defer_levels(struct pca953x_chip *chip, unsigned long *p
 	DECLARE_BITMAP(levels, MAX_LINE);
 
 	bitmap_or(levels, chip->irq_trig_level_low, chip->irq_trig_level_high, gc->ngpio);
+	bitmap_and(chip->irq_level_active, pending, levels, gc->ngpio);
 	if (bitmap_intersects(pending, levels, gc->ngpio))
 		WRITE_ONCE(chip->irq_level_recheck, true);
 
@@ -1232,6 +1235,28 @@ static int pca953x_irq_setup(struct pca953x_chip *chip, int irq_base)
 	return 0;
 }
 
+static void pca953x_irq_suspend(struct pca953x_chip *chip)
+{
+	/* Filled in by the IRQ thread that disable_irq() waits for */
+	bitmap_zero(chip->irq_level_active, MAX_LINE);
+}
+
+/* An active level raises no new interrupt: wake up for it right away */
+static void pca953x_irq_suspend_noirq(struct pca953x_chip *chip)
+{
+	struct gpio_chip *gc = &chip->gpio_chip;
+	int level;
+
+	for_each_set_bit(level, chip->irq_level_active, gc->ngpio) {
+		int irq = irq_find_mapping(gc->irq.domain, level);
+
+		if (irq > 0 && irqd_is_wakeup_set(irq_get_irq_data(irq))) {
+			pm_system_wakeup();
+			return;
+		}
+	}
+}
+
 #else /* CONFIG_GPIO_PCA953X_IRQ */
 static int pca953x_irq_setup(struct pca953x_chip *chip, int irq_base)
 {
@@ -1245,6 +1270,14 @@ static int pca953x_irq_setup(struct pca953x_chip *chip, int irq_base)
 }
 
 static void pca953x_irq_level_recheck(struct pca953x_chip *chip)
+{
+}
+
+static void pca953x_irq_suspend(struct pca953x_chip *chip)
+{
+}
+
+static void pca953x_irq_suspend_noirq(struct pca953x_chip *chip)
 {
 }
 #endif
@@ -1526,6 +1559,8 @@ static int pca953x_restore_context(struct pca953x_chip *chip)
 
 static void pca953x_save_context(struct pca953x_chip *chip)
 {
+	pca953x_irq_suspend(chip);
+
 	/* Disable IRQ to prevent early triggering while regmap "cache only" is on */
 	if (chip->client->irq > 0)
 		disable_irq(chip->client->irq);
@@ -1570,7 +1605,17 @@ static int pca953x_resume(struct device *dev)
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(pca953x_pm_ops, pca953x_suspend, pca953x_resume);
+static int pca953x_suspend_noirq(struct device *dev)
+{
+	pca953x_irq_suspend_noirq(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static const struct dev_pm_ops pca953x_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pca953x_suspend, pca953x_resume)
+	.suspend_noirq = pm_sleep_ptr(pca953x_suspend_noirq),
+};
 
 /* convenience to stop overlong match-table lines */
 #define OF_653X(__nrgpio, __int) ((void *)(__nrgpio | PCAL653X_TYPE | __int))
