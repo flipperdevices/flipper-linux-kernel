@@ -598,6 +598,29 @@ level change at read time, and may not be attributable to a specific edge. This
 does not reduce detection compared to the generic path, but reflects inherent
 atomicity limitations.
 
+Level-triggered interrupts
+--------------------------
+
+The chips only interrupt when an input changes, so the driver emulates
+level-triggered interrupts: after handling one, and when one is enabled, it
+reads the inputs again, and keeps raising the interrupt for as long as the
+line stays active, as a level-sensitive interrupt controller would.
+
+This has some consequences:
+
+- Each re-check is an I2C transfer. A consumer that returns from its handler
+  with the line still active makes the driver poll the expander in a loop,
+  and other devices sharing the expander's own interrupt line wait until it
+  stops.
+- An expander whose interrupt comes from another expander re-checks its
+  levels only after handling its own interrupt. A level that is already
+  active when its consumer enables it, or that stays active over system
+  suspend, is only noticed at the next input change on that expander.
+  Level-triggered consumers are better served by an expander whose interrupt
+  goes straight to an interrupt controller.
+- A level-triggered wakeup interrupt still active when the system suspends
+  aborts the suspend, as it would on a level-sensitive interrupt controller.
+
 Datasheets
 ==========
 
