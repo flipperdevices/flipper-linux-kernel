@@ -57,6 +57,11 @@ enum fo_fwupd_error {
 /* Firmware version as packed by the MCU build, the patch level kept apart */
 #define FO_FWUPD_VERSION_MAJOR		GENMASK(15, 8)
 #define FO_FWUPD_VERSION_MINOR		GENMASK(7, 0)
+#define FO_FWUPD_VERSION_PATCH		GENMASK(15, 8)
+#define FO_FWUPD_VERSION_STAGE		GENMASK(7, 0)
+
+/* Stage N is X.Y.Z-rcN; a release has none, and an untagged build reads 0 */
+#define FO_FWUPD_STAGE_RELEASE		0xff
 
 #define FO_FWUPD_BOOT_TYPE_NORMAL	0
 #define FO_FWUPD_BOOT_TYPE_FLASH_UPDATE	1
@@ -652,6 +657,22 @@ static const struct fw_upload_ops fo_fwupd_ops = {
 	.cleanup	= fo_fwupd_cleanup,
 };
 
+static int fo_fwupd_format_version(char *buf, size_t len,
+				   unsigned int version, unsigned int patch)
+{
+	unsigned int stage = FIELD_GET(FO_FWUPD_VERSION_STAGE, patch);
+	int n;
+
+	n = scnprintf(buf, len, "%lu.%lu.%lu",
+		      FIELD_GET(FO_FWUPD_VERSION_MAJOR, version),
+		      FIELD_GET(FO_FWUPD_VERSION_MINOR, version),
+		      FIELD_GET(FO_FWUPD_VERSION_PATCH, patch));
+	if (stage && stage != FO_FWUPD_STAGE_RELEASE)
+		n += scnprintf(buf + n, len - n, "-rc%u", stage);
+
+	return n;
+}
+
 static ssize_t fo_fwupd_show_version(struct fo_fwupd *fw, char *buf,
 				     unsigned int version_reg,
 				     unsigned int patch_reg)
@@ -671,9 +692,9 @@ static ssize_t fo_fwupd_show_version(struct fo_fwupd *fw, char *buf,
 	if (ret)
 		return ret;
 
-	return sysfs_emit(buf, "%lu.%lu.%u\n",
-			  FIELD_GET(FO_FWUPD_VERSION_MAJOR, version),
-			  FIELD_GET(FO_FWUPD_VERSION_MINOR, version), patch);
+	ret = fo_fwupd_format_version(buf, PAGE_SIZE, version, patch);
+
+	return ret + sysfs_emit_at(buf, ret, "\n");
 }
 
 static ssize_t firmware_version_show(struct device *dev,
@@ -779,6 +800,7 @@ static const struct of_device_id fo_fwupd_targets[] = {
 static void fo_fwupd_report_boot(struct fo_fwupd *fw)
 {
 	unsigned int slot, type, version, patch;
+	char ver[32];
 
 	if (fo_fwupd_boot_status(fw, &slot, &type))
 		return;
@@ -789,10 +811,9 @@ static void fo_fwupd_report_boot(struct fo_fwupd *fw)
 		    regmap_read(fw->regmap, FOMCU_REG_FWUPD_PATCH, &patch))
 			return;
 
-		dev_info(fw->dev, "MCU runs updated firmware %lu.%lu.%u from slot %c\n",
-			 FIELD_GET(FO_FWUPD_VERSION_MAJOR, version),
-			 FIELD_GET(FO_FWUPD_VERSION_MINOR, version), patch,
-			 slot);
+		fo_fwupd_format_version(ver, sizeof(ver), version, patch);
+		dev_info(fw->dev, "MCU runs updated firmware %s from slot %c\n",
+			 ver, slot);
 		break;
 	case FO_FWUPD_BOOT_TYPE_REVERTED:
 		dev_warn(fw->dev, "MCU firmware update failed to boot, slot %c runs the previous firmware\n",
