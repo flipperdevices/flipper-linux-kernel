@@ -234,6 +234,7 @@ struct pca953x_chip {
 	DECLARE_BITMAP(irq_trig_level_low, MAX_LINE);
 	bool irq_level_recheck;
 #endif
+	bool suspended __guarded_by(&i2c_lock);
 	atomic_t wakeup_path;
 
 	struct i2c_client *client;
@@ -841,6 +842,17 @@ static bool pca953x_irq_is_level(struct pca953x_chip *chip, irq_hw_number_t hwir
 	       test_bit(hwirq, chip->irq_trig_level_high);
 }
 
+static void pca953x_irq_enable(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	struct pca953x_chip *chip = gpiochip_get_data(gc);
+
+	pca953x_irq_unmask(d);
+
+	if (pca953x_irq_is_level(chip, irqd_to_hwirq(d)))
+		WRITE_ONCE(chip->irq_level_recheck, true);
+}
+
 static int pca953x_irq_set_wake(struct irq_data *d, unsigned int on)
 {
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
@@ -924,6 +936,9 @@ static void pca953x_irq_bus_sync_unlock(struct irq_data *d)
 
 	pca953x_irq_bus_sync(chip);
 	mutex_unlock(&chip->irq_lock);
+
+	/* Once i2c_lock is free for the IRQ thread */
+	pca953x_irq_level_recheck(chip);
 }
 
 static int pca953x_irq_set_type(struct irq_data *d, unsigned int type)
@@ -942,6 +957,10 @@ static int pca953x_irq_set_type(struct irq_data *d, unsigned int type)
 	assign_bit(hwirq, chip->irq_trig_raise, type & IRQ_TYPE_EDGE_RISING);
 	assign_bit(hwirq, chip->irq_trig_level_low, type & IRQ_TYPE_LEVEL_LOW);
 	assign_bit(hwirq, chip->irq_trig_level_high, type & IRQ_TYPE_LEVEL_HIGH);
+
+	/* A disabled line is re-checked on enable */
+	if ((type & IRQ_TYPE_LEVEL_MASK) && !irqd_irq_disabled(d))
+		WRITE_ONCE(chip->irq_level_recheck, true);
 
 	return 0;
 }
@@ -970,6 +989,7 @@ static void pca953x_irq_print_chip(struct irq_data *data, struct seq_file *p)
 static const struct irq_chip pca953x_irq_chip = {
 	.irq_mask		= pca953x_irq_mask,
 	.irq_unmask		= pca953x_irq_unmask,
+	.irq_enable		= pca953x_irq_enable,
 	.irq_set_wake		= pca953x_irq_set_wake,
 	.irq_bus_lock		= pca953x_irq_bus_lock,
 	.irq_bus_sync_unlock	= pca953x_irq_bus_sync_unlock,
@@ -1058,6 +1078,10 @@ static bool pca953x_irq_pending(struct pca953x_chip *chip, unsigned long *pendin
 static bool pca953x_irq_scan(struct pca953x_chip *chip, unsigned long *pending)
 {
 	guard(mutex)(&chip->i2c_lock);
+
+	/* Cache-only: keep the recheck for resume */
+	if (chip->suspended)
+		return false;
 
 	WRITE_ONCE(chip->irq_level_recheck, false);
 
@@ -1487,6 +1511,7 @@ static int pca953x_restore_context(struct pca953x_chip *chip)
 			regcache_cache_only(chip->regmap, true);
 			return ret;
 		}
+		chip->suspended = false;
 	}
 
 	/* Only once the IRQ thread can read the inputs */
@@ -1508,6 +1533,7 @@ static void pca953x_save_context(struct pca953x_chip *chip)
 	/* Only now: disable_irq() waits for the IRQ thread, which takes it */
 	guard(mutex)(&chip->i2c_lock);
 	regcache_cache_only(chip->regmap, true);
+	chip->suspended = true;
 }
 
 static int pca953x_suspend(struct device *dev)
