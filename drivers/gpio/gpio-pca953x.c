@@ -860,10 +860,10 @@ static void pca953x_irq_bus_lock(struct irq_data *d)
 	mutex_lock(&chip->irq_lock);
 }
 
-static void pca953x_irq_bus_sync_unlock(struct irq_data *d)
+static void pca953x_irq_bus_sync(struct pca953x_chip *chip)
+	__must_hold(&chip->irq_lock)
 {
-	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
-	struct pca953x_chip *chip = gpiochip_get_data(gc);
+	struct gpio_chip *gc = &chip->gpio_chip;
 	DECLARE_BITMAP(irq_mask, MAX_LINE);
 	DECLARE_BITMAP(reg_direction, MAX_LINE);
 	int level;
@@ -888,7 +888,7 @@ static void pca953x_irq_bus_sync_unlock(struct irq_data *d)
 	/* Switch direction to input if needed */
 	ret = pca953x_read_regs(chip, chip->regs->direction, reg_direction);
 	if (ret)
-		goto out;
+		return;
 
 	bitmap_or(irq_mask, chip->irq_trig_fall, chip->irq_trig_raise, gc->ngpio);
 	bitmap_or(irq_mask, irq_mask, chip->irq_trig_level_high, gc->ngpio);
@@ -897,8 +897,14 @@ static void pca953x_irq_bus_sync_unlock(struct irq_data *d)
 	/* Look for any newly setup interrupt */
 	for_each_andnot_bit(level, irq_mask, reg_direction, gc->ngpio)
 		pca953x_gpio_direction_input_unlocked(&chip->gpio_chip, level);
+}
 
-out:
+static void pca953x_irq_bus_sync_unlock(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	struct pca953x_chip *chip = gpiochip_get_data(gc);
+
+	pca953x_irq_bus_sync(chip);
 	mutex_unlock(&chip->irq_lock);
 }
 
@@ -1030,35 +1036,45 @@ static bool pca953x_irq_pending(struct pca953x_chip *chip, unsigned long *pendin
 	return !bitmap_empty(pending, gc->ngpio);
 }
 
+static bool pca953x_irq_scan(struct pca953x_chip *chip, unsigned long *pending)
+{
+	guard(mutex)(&chip->i2c_lock);
+
+	return pca953x_irq_pending(chip, pending);
+}
+
+static bool pca953x_irq_dispatch(struct pca953x_chip *chip, unsigned long *pending)
+{
+	struct gpio_chip *gc = &chip->gpio_chip;
+	bool handled = false;
+	int level;
+
+	for_each_set_bit(level, pending, gc->ngpio) {
+		int nested_irq = irq_find_mapping(gc->irq.domain, level);
+
+		if (unlikely(nested_irq <= 0)) {
+			dev_warn_ratelimited(gc->parent, "unmapped interrupt %d\n", level);
+			continue;
+		}
+
+		handle_nested_irq(nested_irq);
+		handled = true;
+	}
+
+	return handled;
+}
+
 static irqreturn_t pca953x_irq_handler(int irq, void *devid)
 {
 	struct pca953x_chip *chip = devid;
-	struct gpio_chip *gc = &chip->gpio_chip;
 	DECLARE_BITMAP(pending, MAX_LINE);
-	int level;
-	bool ret;
 
 	bitmap_zero(pending, MAX_LINE);
 
-	scoped_guard(mutex, &chip->i2c_lock)
-		ret = pca953x_irq_pending(chip, pending);
-	if (ret) {
-		ret = 0;
+	if (!pca953x_irq_scan(chip, pending))
+		return IRQ_NONE;
 
-		for_each_set_bit(level, pending, gc->ngpio) {
-			int nested_irq = irq_find_mapping(gc->irq.domain, level);
-
-			if (unlikely(nested_irq <= 0)) {
-				dev_warn_ratelimited(gc->parent, "unmapped interrupt %d\n", level);
-				continue;
-			}
-
-			handle_nested_irq(nested_irq);
-			ret = 1;
-		}
-	}
-
-	return IRQ_RETVAL(ret);
+	return IRQ_RETVAL(pca953x_irq_dispatch(chip, pending));
 }
 
 static int pca953x_irq_setup(struct pca953x_chip *chip, int irq_base)
