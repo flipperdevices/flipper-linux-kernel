@@ -232,6 +232,7 @@ struct pca953x_chip {
 	DECLARE_BITMAP(irq_trig_fall, MAX_LINE);
 	DECLARE_BITMAP(irq_trig_level_high, MAX_LINE);
 	DECLARE_BITMAP(irq_trig_level_low, MAX_LINE);
+	bool irq_level_recheck;
 #endif
 	atomic_t wakeup_path;
 
@@ -834,6 +835,12 @@ static void pca953x_irq_unmask(struct irq_data *d)
 	set_bit(hwirq, chip->irq_mask);
 }
 
+static bool pca953x_irq_is_level(struct pca953x_chip *chip, irq_hw_number_t hwirq)
+{
+	return test_bit(hwirq, chip->irq_trig_level_low) ||
+	       test_bit(hwirq, chip->irq_trig_level_high);
+}
+
 static int pca953x_irq_set_wake(struct irq_data *d, unsigned int on)
 {
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
@@ -850,6 +857,17 @@ static int pca953x_irq_set_wake(struct irq_data *d, unsigned int on)
 		atomic_dec(&chip->wakeup_path);
 
 	return 0;
+}
+
+/*
+ * The chip only interrupts on input changes: scan for levels already active.
+ * An expander whose own interrupt is nested has no thread: a level then waits
+ * for the next input change.
+ */
+static void pca953x_irq_level_recheck(struct pca953x_chip *chip)
+{
+	if (READ_ONCE(chip->irq_level_recheck))
+		irq_wake_thread(chip->client->irq, chip);
 }
 
 static void pca953x_irq_bus_lock(struct irq_data *d)
@@ -1036,9 +1054,12 @@ static bool pca953x_irq_pending(struct pca953x_chip *chip, unsigned long *pendin
 	return !bitmap_empty(pending, gc->ngpio);
 }
 
+/* Any scan does a pending recheck */
 static bool pca953x_irq_scan(struct pca953x_chip *chip, unsigned long *pending)
 {
 	guard(mutex)(&chip->i2c_lock);
+
+	WRITE_ONCE(chip->irq_level_recheck, false);
 
 	return pca953x_irq_pending(chip, pending);
 }
@@ -1064,17 +1085,67 @@ static bool pca953x_irq_dispatch(struct pca953x_chip *chip, unsigned long *pendi
 	return handled;
 }
 
+/* A level-triggered line just handled and still enabled may still be active */
+static bool pca953x_irq_level_enabled(struct pca953x_chip *chip, unsigned long *pending)
+{
+	struct gpio_chip *gc = &chip->gpio_chip;
+	int level;
+
+	for_each_set_bit(level, pending, gc->ngpio) {
+		struct irq_data *d;
+		int nested_irq;
+
+		if (!pca953x_irq_is_level(chip, level))
+			continue;
+
+		nested_irq = irq_find_mapping(gc->irq.domain, level);
+		if (nested_irq <= 0)
+			continue;
+
+		d = irq_get_irq_data(nested_irq);
+		if (d && !irqd_irq_disabled(d))
+			return true;
+	}
+
+	return false;
+}
+
+/* Leave the levels still active to resume */
+static void pca953x_irq_defer_levels(struct pca953x_chip *chip, unsigned long *pending)
+{
+	struct gpio_chip *gc = &chip->gpio_chip;
+	DECLARE_BITMAP(levels, MAX_LINE);
+
+	bitmap_or(levels, chip->irq_trig_level_low, chip->irq_trig_level_high, gc->ngpio);
+	if (bitmap_intersects(pending, levels, gc->ngpio))
+		WRITE_ONCE(chip->irq_level_recheck, true);
+
+	bitmap_andnot(pending, pending, levels, gc->ngpio);
+}
+
 static irqreturn_t pca953x_irq_handler(int irq, void *devid)
 {
 	struct pca953x_chip *chip = devid;
 	DECLARE_BITMAP(pending, MAX_LINE);
+	bool handled = false;
+	bool stop;
 
-	bitmap_zero(pending, MAX_LINE);
+	/* The chip only interrupts on input changes: rescan while levels stay active */
+	do {
+		bitmap_zero(pending, MAX_LINE);
 
-	if (!pca953x_irq_scan(chip, pending))
-		return IRQ_NONE;
+		if (!pca953x_irq_scan(chip, pending))
+			break;
 
-	return IRQ_RETVAL(pca953x_irq_dispatch(chip, pending));
+		/* disable_irq() waits for this handler */
+		stop = handled && irqd_irq_disabled(irq_get_irq_data(irq));
+		if (stop)
+			pca953x_irq_defer_levels(chip, pending);
+
+		handled |= pca953x_irq_dispatch(chip, pending);
+	} while (!stop && pca953x_irq_level_enabled(chip, pending));
+
+	return IRQ_RETVAL(handled);
 }
 
 static int pca953x_irq_setup(struct pca953x_chip *chip, int irq_base)
@@ -1147,6 +1218,10 @@ static int pca953x_irq_setup(struct pca953x_chip *chip, int irq_base)
 		dev_warn(dev, "interrupt support not compiled in\n");
 
 	return 0;
+}
+
+static void pca953x_irq_level_recheck(struct pca953x_chip *chip)
+{
 }
 #endif
 
@@ -1417,6 +1492,9 @@ static int pca953x_restore_context(struct pca953x_chip *chip)
 	/* Only once the IRQ thread can read the inputs */
 	if (chip->client->irq > 0)
 		enable_irq(chip->client->irq);
+
+	/* Any re-check deferred over suspend */
+	pca953x_irq_level_recheck(chip);
 
 	return 0;
 }
