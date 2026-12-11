@@ -1245,6 +1245,14 @@ static int nau8822_i2c_probe(struct i2c_client *i2c)
 
 	/* Reset the codec */
 	ret = regmap_write(nau8822->regmap, NAU8822_REG_RESET, 0x00);
+	if (ret == -ENXIO) {
+		/*
+		 * A codec powered up below its I2C pull-up voltage NAKs its
+		 * first access, but takes the next one.
+		 */
+		dev_warn(dev, "Reset write NAKed, retrying\n");
+		ret = regmap_write(nau8822->regmap, NAU8822_REG_RESET, 0x00);
+	}
 	if (ret != 0) {
 		dev_err(&i2c->dev, "Failed to issue reset: %d\n", ret);
 		return ret;
