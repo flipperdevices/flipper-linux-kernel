@@ -382,6 +382,7 @@
 		data-role = "host";
 		label = "USB-C2";
 		power-role = "source";
+		typec-power-opmode = "3.0A";
 
 		ports {
 			#address-cells = <1>;
