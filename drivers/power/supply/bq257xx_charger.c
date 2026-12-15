@@ -156,6 +156,7 @@ struct bq257xx_chip_info {
  * @vbat_max: maximum charge voltage (uV)
  * @ichg_max: maximum charge current (uA)
  * @vsys_min: minimum system voltage (uV)
+ * @iterm: charge termination current, 0 for the device default (uA)
  * @ichg_target: charge current set by userspace, 0 if none (uA)
  * @cooling_state: thermal throttling of the charge current, in tenths of
  *		   @ichg_max taken off
@@ -204,6 +205,7 @@ struct bq257xx_chg {
 	u32 vbat_max;
 	u32 ichg_max;
 	u32 vsys_min;
+	u32 iterm;
 	int ichg_target;
 	unsigned long cooling_state;
 	int vbatreg_target;
@@ -508,6 +510,28 @@ static int bq25792_set_min_vsys(struct bq257xx_chg *pdata, int vsys)
 
 	return regmap_write(pdata->bq->regmap,
 			    BQ25792_REG00_MIN_SYS_VOLTAGE, reg);
+}
+
+/**
+ * bq25792_set_iterm() - Set the charge termination current
+ * @pdata: driver platform data
+ * @iterm: current value to set in uA
+ *
+ * Round up to the next step, towards ending the charge earlier.
+ *
+ * Return: Returns 0 on success or error on failure to write.
+ */
+static int bq25792_set_iterm(struct bq257xx_chg *pdata, u32 iterm)
+{
+	unsigned int reg;
+
+	iterm = clamp(iterm, BQ25792_ITERM_MIN_UA, BQ25792_ITERM_MAX_UA);
+	reg = DIV_ROUND_UP(iterm, BQ25792_ITERM_STEP_UA);
+
+	return regmap_update_bits(pdata->bq->regmap,
+				  BQ25792_REG09_TERMINATION_CONTROL,
+				  BQ25792_REG09_ITERM_MASK,
+				  FIELD_PREP(BQ25792_REG09_ITERM_MASK, reg));
 }
 
 /**
@@ -1150,10 +1174,10 @@ static int bq25792_set_jeita(struct bq257xx_chg *pdata)
  * Initialize the BQ25792 by disabling the watchdog, enabling discharge
  * current sensing without an OTG discharge current limit, and configuring
  * input current regulation.
- * Set the charge current, charge voltage, minimum system voltage, and
- * input current limit from platform data. Enable and configure the ADC
- * to measure all available channels, and program the battery charging
- * temperature range.
+ * Set the charge current, charge voltage, minimum system voltage,
+ * termination current and input current limit from platform data. Enable
+ * and configure the ADC to measure all available channels, and program the
+ * battery charging temperature range.
  *
  * Return: Returns 0 on success or error code on error.
  */
@@ -1223,6 +1247,12 @@ static int bq25792_hw_init(struct bq257xx_chg *pdata)
 	ret = bq25792_set_min_vsys(pdata, pdata->vsys_min);
 	if (ret)
 		return ret;
+
+	if (pdata->iterm) {
+		ret = bq25792_set_iterm(pdata, pdata->iterm);
+		if (ret)
+			return ret;
+	}
 
 	ret = pdata->chip->bq257xx_set_iindpm(pdata, pdata->iindpm_max);
 	if (ret)
@@ -1893,6 +1923,8 @@ static int bq257xx_charger_init(struct power_supply *psy)
 	pdata->vsys_min = bat_info->voltage_min_design_uv;
 	pdata->vbat_max = bat_info->constant_charge_voltage_max_uv;
 	pdata->ichg_max = bat_info->constant_charge_current_max_ua;
+	if (bat_info->charge_term_current_ua > 0)
+		pdata->iterm = bat_info->charge_term_current_ua;
 
 	pdata->temp_charge_min = bat_info->temp_charge_min;
 	pdata->temp_charge_max = bat_info->temp_charge_max;
