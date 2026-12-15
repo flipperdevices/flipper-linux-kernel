@@ -27,8 +27,9 @@
 		alert-low-temp-charge-current-microamp = <620000>;
 		charge-full-design-microamp-hours = <3100000>;
 		charge-range-celsius = <0 60>;
+		charge-term-current-microamp = <80000>;
 		constant-charge-current-max-microamp = <3100000>;
-		constant-charge-voltage-max-microvolt = <8650000>;
+		constant-charge-voltage-max-microvolt = <8900000>;
 		device-chemistry = "lithium-ion-polymer";
 		operating-range-celsius = <0 60>;
 		voltage-min-design-microvolt = <6000000>;
