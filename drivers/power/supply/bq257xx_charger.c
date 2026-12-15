@@ -37,6 +37,9 @@ struct bq257xx_chg;
 /* Cooling states, each taking a tenth off the battery's max charging current */
 #define BQ257XX_COOLING_STATES	10
 
+/* Battery temperature whose OCV table maps the charge control thresholds */
+#define BQ257XX_OCV_TEMP_C	25
+
 /*
  * Kick the 1s BQ25792 watchdog four times per period, so that traffic on the
  * shared bus or scheduling delays can't let it expire under a running system
@@ -89,6 +92,10 @@ struct bq257xx_adc {
  * @bq257xx_wdt_kick: optional, reset the device watchdog, which hw_init
  *		      starts; returns 1 if it had expired and reset the device
  * @bq257xx_wdt_stop: stop the device watchdog, with bq257xx_wdt_kick
+ * @bq257xx_set_vrechg: optional, program the recharge threshold for the
+ *			charge voltage target and @charge_start, and charge
+ *			again for them; offers the charge control thresholds
+ *			with a battery OCV table
  */
 struct bq257xx_chip_info {
 	const enum power_supply_property *properties;
@@ -117,6 +124,7 @@ struct bq257xx_chip_info {
 				const struct bq257xx_adc *adc, int *raw);
 	int (*bq257xx_wdt_kick)(struct bq257xx_chg *pdata);
 	int (*bq257xx_wdt_stop)(struct bq257xx_chg *pdata);
+	int (*bq257xx_set_vrechg)(struct bq257xx_chg *pdata);
 };
 
 /**
@@ -170,6 +178,11 @@ struct bq257xx_chip_info {
  * @alert_high_ichg: charge current above @temp_alert_max (uA)
  * @alert_high_vbatreg: charge voltage above @temp_alert_max (uV)
  * @wdt_work: kicks the device watchdog, and restores the device if it expired
+ * @ocv_table: battery OCV table nearest to room temperature, for the charge
+ *	       control thresholds, NULL if the battery has none
+ * @ocv_table_len: number of entries in @ocv_table
+ * @charge_start: capacity below which charging starts again, -1 without
+ *		  @ocv_table for the device default (%)
  */
 struct bq257xx_chg {
 	const struct bq257xx_chip_info *chip;
@@ -218,6 +231,9 @@ struct bq257xx_chg {
 	u32 alert_high_ichg;
 	u32 alert_high_vbatreg;
 	struct delayed_work wdt_work;
+	const struct power_supply_battery_ocv_table *ocv_table;
+	int ocv_table_len;
+	int charge_start;
 };
 
 /**
@@ -532,6 +548,63 @@ static int bq25792_set_iterm(struct bq257xx_chg *pdata, u32 iterm)
 				  BQ25792_REG09_TERMINATION_CONTROL,
 				  BQ25792_REG09_ITERM_MASK,
 				  FIELD_PREP(BQ25792_REG09_ITERM_MASK, reg));
+}
+
+/**
+ * bq25792_vrechg_field() - Get the recharge threshold for the settings
+ * @pdata: driver platform data
+ *
+ * Start charging again below the charge voltage target at the OCV of
+ * @charge_start, or by 5% of the maximum charge voltage without an OCV
+ * table. Round down, towards starting again sooner.
+ *
+ * Return: Returns the VRECHG field value.
+ */
+static u8 bq25792_vrechg_field(struct bq257xx_chg *pdata)
+{
+	int vreg = min_t(int, pdata->vbatreg_target ?: pdata->vbat_max,
+			 pdata->vbat_max);
+	int offset = pdata->vbat_max / 20;
+
+	if (pdata->ocv_table && pdata->charge_start >= 0)
+		offset = vreg - power_supply_cap2ocv_simple(pdata->ocv_table,
+							    pdata->ocv_table_len,
+							    pdata->charge_start);
+
+	offset = clamp(offset, BQ25792_VRECHG_MIN_UV, BQ25792_VRECHG_MAX_UV);
+
+	return (offset - BQ25792_VRECHG_MIN_UV) / BQ25792_VRECHG_STEP_UV;
+}
+
+/**
+ * bq25792_set_vrechg() - Set the recharge threshold for new charge limits
+ * @pdata: driver platform data
+ *
+ * Start a new charge cycle for the new limits too: after terminating, the
+ * device charges again only once the battery drops below the recharge
+ * threshold, even if the charge voltage has gone up since.
+ *
+ * Return: Returns 0 on success or error on failure to write.
+ */
+static int bq25792_set_vrechg(struct bq257xx_chg *pdata)
+{
+	struct regmap *regmap = pdata->bq->regmap;
+	int ret;
+
+	ret = regmap_update_bits(regmap, BQ25792_REG0A_RECHARGE_CONTROL,
+				 BQ25792_REG0A_VRECHG_MASK,
+				 FIELD_PREP(BQ25792_REG0A_VRECHG_MASK,
+					    bq25792_vrechg_field(pdata)));
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(regmap, BQ25792_REG0F_CHARGER_CONTROL_0,
+				 BQ25792_REG0F_EN_CHG, 0);
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(regmap, BQ25792_REG0F_CHARGER_CONTROL_0,
+				  BQ25792_REG0F_EN_CHG, BQ25792_REG0F_EN_CHG);
 }
 
 /**
@@ -1227,9 +1300,7 @@ static int bq25792_hw_init(struct bq257xx_chg *pdata)
 	/* Recharge voltage detection deglitch time (default 1024ms) */
 	reg |= FIELD_PREP(BQ25792_REG0A_TRECHG_MASK, BQ25792_TRECHG_1024MS);
 
-	/* Recharge voltage offset: 5% of the set charge voltage */
-	reg |= FIELD_PREP(BQ25792_REG0A_VRECHG_MASK,
-			  (pdata->vbat_max / 20 - BQ25792_VRECHG_MIN_UV) / BQ25792_VRECHG_STEP_UV);
+	reg |= FIELD_PREP(BQ25792_REG0A_VRECHG_MASK, bq25792_vrechg_field(pdata));
 
 	ret = regmap_write(regmap, BQ25792_REG0A_RECHARGE_CONTROL, reg);
 	if (ret)
@@ -1442,14 +1513,105 @@ static int bq257xx_set_user_iindpm(struct bq257xx_chg *pdata, int iindpm)
 }
 
 /**
+ * bq257xx_apply_vbatreg() - Program the charge voltage target
+ * @pdata: driver platform data
+ * @vbatreg: charge voltage target, 0 for the battery maximum (uV)
+ *
+ * Program the recharge threshold along, which the device holds relative to
+ * the charge voltage.
+ *
+ * Return: Returns 0 on success or error code on failure.
+ */
+static int bq257xx_apply_vbatreg(struct bq257xx_chg *pdata, int vbatreg)
+{
+	int ret;
+
+	ret = pdata->chip->bq257xx_set_vbatreg(pdata, vbatreg ?: pdata->vbat_max);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &pdata->lock)
+		pdata->vbatreg_target = vbatreg;
+
+	if (!pdata->chip->bq257xx_set_vrechg)
+		return 0;
+
+	return pdata->chip->bq257xx_set_vrechg(pdata);
+}
+
+/**
+ * bq257xx_set_charge_end() - Charge the battery up to a capacity
+ * @pdata: driver platform data
+ * @cap: capacity to charge up to (%)
+ *
+ * Charge to the OCV of @cap, or to the battery maximum at 100%. A battery
+ * above that goes on supplying the system until it has come down to it.
+ *
+ * Return: Returns 0 on success or error code on failure.
+ */
+static int bq257xx_set_charge_end(struct bq257xx_chg *pdata, int cap)
+{
+	if (!pdata->ocv_table)
+		return -ENODATA;
+	if (cap < 0 || cap > 100)
+		return -EINVAL;
+
+	if (cap == 100)
+		return bq257xx_apply_vbatreg(pdata, 0);
+
+	return bq257xx_apply_vbatreg(pdata,
+				     power_supply_cap2ocv_simple(pdata->ocv_table,
+								 pdata->ocv_table_len,
+								 cap));
+}
+
+/**
+ * bq257xx_set_charge_start() - Start charging again below a capacity
+ * @pdata: driver platform data
+ * @cap: capacity below which to start charging again (%)
+ *
+ * Return: Returns 0 on success or error code on failure.
+ */
+static int bq257xx_set_charge_start(struct bq257xx_chg *pdata, int cap)
+{
+	if (!pdata->ocv_table)
+		return -ENODATA;
+	if (cap < 0 || cap > 100)
+		return -EINVAL;
+
+	scoped_guard(mutex, &pdata->lock)
+		pdata->charge_start = cap;
+
+	return pdata->chip->bq257xx_set_vrechg(pdata);
+}
+
+/**
+ * bq257xx_charge_end() - Get the capacity the battery charges up to
+ * @pdata: driver platform data
+ *
+ * Return: Returns the capacity for the charge voltage target (%).
+ */
+static int bq257xx_charge_end(struct bq257xx_chg *pdata)
+{
+	if (!pdata->vbatreg_target ||
+	    pdata->vbatreg_target >= (int)pdata->vbat_max)
+		return 100;
+
+	return power_supply_ocv2cap_simple(pdata->ocv_table,
+					   pdata->ocv_table_len,
+					   pdata->vbatreg_target);
+}
+
+/**
  * bq257xx_set_charger_property() - Set a power supply property
  * @psy: power supply device
  * @prop: power supply property to set
  * @val: value to set for the property
  *
  * Handle requests to set power supply properties such as input current
- * limit, constant charge voltage, and constant charge current. Routes
- * the request to the chip-specific implementation.
+ * limit, constant charge voltage, constant charge current and the charge
+ * control thresholds. Routes the request to the chip-specific
+ * implementation.
  *
  * Return: Returns 0 on success or -EINVAL if property is not supported.
  */
@@ -1466,10 +1628,13 @@ static int bq257xx_set_charger_property(struct power_supply *psy,
 
 	/* Keep the battery charge voltage and current to restore them */
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
-		ret = pdata->chip->bq257xx_set_vbatreg(pdata, val->intval);
-		if (!ret)
-			pdata->vbatreg_target = val->intval;
-		return ret;
+		return bq257xx_apply_vbatreg(pdata, val->intval);
+
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		return bq257xx_set_charge_start(pdata, val->intval);
+
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return bq257xx_set_charge_end(pdata, val->intval);
 
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX: {
 		int old;
@@ -1550,6 +1715,18 @@ static int bq257xx_get_charger_property(struct power_supply *psy,
 
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		return pdata->chip->bq257xx_get_vbatreg(pdata, &val->intval);
+
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (!pdata->ocv_table)
+			return -ENODATA;
+		val->intval = pdata->charge_start;
+		break;
+
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (!pdata->ocv_table)
+			return -ENODATA;
+		val->intval = bq257xx_charge_end(pdata);
+		break;
 
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return pdata->chip->bq257xx_get_cur(pdata, &val->intval);
@@ -1632,8 +1809,8 @@ static const enum power_supply_property bq25792_power_supply_props[] = {
  * @prop: power supply property to check
  *
  * Determines which power supply properties can be written to. Only
- * charge current limit, charge voltage limit, and input current
- * limit are writeable.
+ * charge current limit, charge voltage limit, input current limit and
+ * the charge control thresholds are writeable.
  *
  * Return: Returns 1 if property is writeable, 0 otherwise.
  */
@@ -1644,6 +1821,8 @@ static int bq257xx_property_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		return true;
 	default:
 		return false;
@@ -1945,6 +2124,34 @@ static int bq257xx_charger_init(struct power_supply *psy)
 	if (bat_info->alert_high_temp_charge_voltage_uv > 0)
 		pdata->alert_high_vbatreg = bat_info->alert_high_temp_charge_voltage_uv;
 
+	/*
+	 * Keep a copy of the OCV table for the charge control thresholds, and
+	 * start charging again about 5% below the maximum charge voltage, as
+	 * the device does by default
+	 */
+	pdata->charge_start = -1;
+	if (pdata->chip->bq257xx_set_vrechg) {
+		const struct power_supply_battery_ocv_table *table;
+		int len;
+
+		table = power_supply_find_ocv2cap_table(bat_info,
+							BQ257XX_OCV_TEMP_C, &len);
+		if (table) {
+			pdata->ocv_table = devm_kmemdup_array(dev, table, len,
+							      sizeof(*table),
+							      GFP_KERNEL);
+			if (!pdata->ocv_table) {
+				power_supply_put_battery_info(psy, bat_info);
+				return -ENOMEM;
+			}
+			pdata->ocv_table_len = len;
+			pdata->charge_start =
+				power_supply_ocv2cap_simple(table, len,
+							    pdata->vbat_max -
+							    pdata->vbat_max / 20);
+		}
+	}
+
 	power_supply_put_battery_info(psy, bat_info);
 
 	ret = device_property_read_u32(dev,
@@ -2175,7 +2382,32 @@ static const struct bq257xx_chip_info bq25792_chip_info = {
 		.bq257xx_read_adc = &bq25792_read_adc,
 		.bq257xx_wdt_kick = &bq25792_wdt_kick,
 		.bq257xx_wdt_stop = &bq25792_wdt_stop,
+		.bq257xx_set_vrechg = &bq25792_set_vrechg,
 };
+
+/**
+ * bq257xx_battery_has_ocv() - Check the battery for an OCV table
+ * @dev: charger device
+ *
+ * The supply parses the battery only while it registers, after its
+ * properties are set, so look for the table in the battery node directly.
+ *
+ * Return: Returns true if the monitored battery has an OCV table.
+ */
+static bool bq257xx_battery_has_ocv(struct device *dev)
+{
+	struct fwnode_handle *battery;
+	bool ret;
+
+	battery = fwnode_find_reference(dev_fwnode(dev), "monitored-battery", 0);
+	if (IS_ERR(battery))
+		return false;
+
+	ret = fwnode_property_present(battery, "ocv-capacity-celsius");
+	fwnode_handle_put(battery);
+
+	return ret;
+}
 
 /**
  * bq257xx_charger_probe() - Probe routine for charger platform device
@@ -2230,6 +2462,23 @@ static int bq257xx_charger_probe(struct platform_device *pdev)
 
 	desc->properties = pdata->chip->properties;
 	desc->num_properties = pdata->chip->num_properties;
+
+	/* Offer the charge control thresholds for a battery with an OCV table */
+	if (pdata->chip->bq257xx_set_vrechg && bq257xx_battery_has_ocv(dev)) {
+		enum power_supply_property *props;
+		size_t num = pdata->chip->num_properties;
+
+		props = devm_kcalloc(dev, num + 2, sizeof(*props), GFP_KERNEL);
+		if (!props)
+			return -ENOMEM;
+
+		memcpy(props, pdata->chip->properties, num * sizeof(*props));
+		props[num++] = POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+		props[num++] = POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+
+		desc->properties = props;
+		desc->num_properties = num;
+	}
 
 	psy_cfg.drv_data = pdata;
 	psy_cfg.fwnode = dev_fwnode(dev);
