@@ -1333,6 +1333,66 @@ int power_supply_batinfo_ocv2cap(struct power_supply_battery_info *info,
 }
 EXPORT_SYMBOL_GPL(power_supply_batinfo_ocv2cap);
 
+/**
+ * power_supply_cap2ocv_simple() - find the battery OCV
+ * @table: Pointer to battery OCV lookup table
+ * @table_len: OCV table length
+ * @cap: Battery capacity in percent
+ *
+ * This helper function is used to look up the battery OCV for a capacity
+ * from one OCV table, the inverse of power_supply_ocv2cap_simple(). The OCV
+ * table must be ordered descending.
+ *
+ * Return: the battery OCV in microvolts.
+ */
+int power_supply_cap2ocv_simple(const struct power_supply_battery_ocv_table *table,
+				int table_len, int cap)
+{
+	int i, high, low;
+
+	for (i = 0; i < table_len; i++)
+		if (cap > table[i].capacity)
+			break;
+
+	/* The library function will deal with high == low */
+	if (i == 0)
+		high = low = i;
+	else if (i == table_len)
+		high = low = i - 1;
+	else
+		high = (low = i) - 1;
+
+	return fixp_linear_interpolate(table[low].capacity,
+				       table[low].ocv,
+				       table[high].capacity,
+				       table[high].ocv,
+				       cap);
+}
+EXPORT_SYMBOL_GPL(power_supply_cap2ocv_simple);
+
+/**
+ * power_supply_batinfo_cap2ocv() - find the battery OCV for a capacity
+ * @info: battery information
+ * @cap: battery capacity in percent
+ * @temp: battery temperature in degree Celsius, to pick the OCV table
+ *
+ * Return: the battery OCV in microvolts, or -EINVAL if the battery has no
+ * OCV table.
+ */
+int power_supply_batinfo_cap2ocv(struct power_supply_battery_info *info,
+				 int cap, int temp)
+{
+	const struct power_supply_battery_ocv_table *table;
+	int table_len;
+
+	table = power_supply_find_ocv2cap_table(info, temp, &table_len);
+	if (!table)
+		return -EINVAL;
+
+	return power_supply_cap2ocv_simple(table, table_len, cap);
+}
+EXPORT_SYMBOL_GPL(power_supply_batinfo_cap2ocv);
+
 bool power_supply_battery_bti_in_range(struct power_supply_battery_info *info,
 				       int resistance)
 {

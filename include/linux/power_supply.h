@@ -900,6 +900,10 @@ power_supply_find_ocv2cap_table(struct power_supply_battery_info *info,
 				int temp, int *table_len);
 extern int power_supply_batinfo_ocv2cap(struct power_supply_battery_info *info,
 					int ocv, int temp);
+extern int power_supply_cap2ocv_simple(const struct power_supply_battery_ocv_table *table,
+				       int table_len, int cap);
+extern int power_supply_batinfo_cap2ocv(struct power_supply_battery_info *info,
+					int cap, int temp);
 extern int
 power_supply_temp2resist_simple(const struct power_supply_resistance_temp_table *table,
 				int table_len, int temp);
