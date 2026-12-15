@@ -31,6 +31,15 @@
 		constant-charge-current-max-microamp = <3100000>;
 		constant-charge-voltage-max-microvolt = <8900000>;
 		device-chemistry = "lithium-ion-polymer";
+		ocv-capacity-celsius = <25>;
+		/* From C/10 discharges of two packs, charged to 8.9V */
+		ocv-capacity-table-0 = <8877000 100>, <8795000 95>, <8703000 90>,
+				       <8593000 85>, <8470000 80>, <8345000 75>,
+				       <8221000 70>, <8092000 65>, <7970000 60>,
+				       <7863000 55>, <7782000 50>, <7713000 45>,
+				       <7655000 40>, <7604000 35>, <7559000 30>,
+				       <7519000 25>, <7477000 20>, <7418000 15>,
+				       <7360000 10>, <7278000 5>, <6607000 0>;
 		operating-range-celsius = <0 60>;
 		voltage-min-design-microvolt = <6000000>;
 	};
