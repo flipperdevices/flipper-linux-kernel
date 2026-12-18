@@ -311,6 +311,7 @@
 		simple-audio-card,format = "i2s";
 		simple-audio-card,frame-master = <&masterdai>;
 		simple-audio-card,mclk-fs = <256>;
+		simple-audio-card,aux-devs = <&headset_jack>;
 		simple-audio-card,pin-switches = "Headphones", "Speaker",
 			"Headset Microphone", "Internal Microphone";
 		simple-audio-card,routing =
@@ -322,7 +323,8 @@
 			"Line Out", "AUXOUT2",
 			"LMICP", "Internal Microphone",
 			"LMICN", "Internal Microphone",
-			"RMICP", "Headset Microphone";
+			"RMICP", "Headset Microphone",
+			"Mic Detect", "Mic Bias";
 		simple-audio-card,widgets =
 			"Headphones", "Headphones",
 			"Line Out", "Line Out",
@@ -559,6 +561,10 @@
 		interrupt-controller;
 		#interrupt-cells = <1>;
 		wakeup-source;
+
+		headset_jack: headset-jack {
+			compatible = "flipper,one-headset-jack";
+		};
 	};
 };
 
