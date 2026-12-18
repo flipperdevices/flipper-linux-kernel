@@ -127,6 +127,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_ES9356
 	imply SND_SOC_ES7134
 	imply SND_SOC_ES7241
+	imply SND_SOC_FLIPPER_ONE_HEADSET
 	imply SND_SOC_FRAMER
 	imply SND_SOC_FS210X
 	imply SND_SOC_GTM601
@@ -1354,6 +1355,17 @@ config SND_SOC_FRAMER
 config SND_SOC_FS_AMP_LIB
 	select CRC16
 	tristate
+
+config SND_SOC_FLIPPER_ONE_HEADSET
+	tristate "Flipper One headset jack detection"
+	depends on MFD_FLIPPER_ONE
+	help
+	  Enable support for headset jack detection on the Flipper One
+	  networking multitool. Its MCU reports headphone and microphone
+	  presence and headset button presses to the sound card.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called snd-soc-flipper-one-headset.
 
 config SND_SOC_FS210X
 	tristate 'FourSemi FS2104/5S digital audio amplifier'

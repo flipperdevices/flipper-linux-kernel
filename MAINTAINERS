@@ -10504,6 +10504,7 @@ F:	drivers/mfd/flipper-one-mcu.c
 F:	drivers/usb/typec/ucsi/ucsi_flipper_one.c
 F:	include/dt-bindings/mfd/flipper,one-mcu.h
 F:	include/linux/mfd/flipper-one-mcu.h
+F:	sound/soc/codecs/flipper-one-headset.c
 
 FLOPPY DRIVER
 M:	Denis Efremov <efremov@linux.com>
