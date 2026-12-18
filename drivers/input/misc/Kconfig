@@ -184,7 +184,7 @@ config INPUT_FLIPPER_ONE
 	help
 	  Say Y here to enable support for human-machine interfacing
 	  functions on the Flipper One networking multitool, including its
-	  builtin buttons, touchpad and headset inputs.
+	  builtin buttons and touchpad.
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called flipper-one-input.

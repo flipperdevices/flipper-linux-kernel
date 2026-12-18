@@ -137,8 +137,11 @@ static const struct regmap_irq_chip fomcu_irq_chip = {
 static const struct resource fo_input_irqs[] = {
 	DEFINE_RES_IRQ_NAMED(FOMCU_INT_INPUT_BTN, "flipper-one-input-btn"),
 	DEFINE_RES_IRQ_NAMED(FOMCU_INT_INPUT_TOUCH, "flipper-one-input-touch"),
-	DEFINE_RES_IRQ_NAMED(FOMCU_INT_INPUT_HEADSET, "flipper-one-input-headset"),
 	DEFINE_RES_IRQ_NAMED(FOMCU_INT_INPUT_SWBTN, "flipper-one-input-swbtn"),
+};
+
+static const struct resource fo_headset_irqs[] = {
+	DEFINE_RES_IRQ_NAMED(FOMCU_INT_INPUT_HEADSET, "flipper-one-headset"),
 };
 
 static const struct resource fo_ucsi_irqs[] = {
@@ -148,6 +151,8 @@ static const struct resource fo_ucsi_irqs[] = {
 static const struct mfd_cell cells[] = {
 	MFD_CELL_NAME("flipper-one-fw-update"),
 	MFD_CELL_NAME("flipper-one-haptic"),
+	MFD_CELL_OF("flipper-one-headset", fo_headset_irqs, NULL, 0, 0,
+		    "flipper,one-headset-jack"),
 	MFD_CELL_RES("flipper-one-input", fo_input_irqs),
 	MFD_CELL_NAME("flipper-one-leds"),
 	MFD_CELL_NAME("flipper-one-power"),

@@ -35,13 +35,6 @@
 #define FO_BTN_UP		BIT(11)
 #define FO_BTN_PTT		BIT(12)
 
-#define FO_HS_HPPRESENT		BIT(0)
-#define FO_HS_MICPRESENT	BIT(1)
-#define FO_HS_BTN_A		BIT(2)
-#define FO_HS_BTN_B		BIT(3)
-#define FO_HS_BTN_C		BIT(4)
-#define FO_HS_BTN_D		BIT(5)
-
 #define FO_SWBTN_POWER		BIT(0)
 
 static irqreturn_t fo_input_btn_handler(int irq, void *data)
@@ -127,41 +120,6 @@ static void fo_input_setup_touch(struct input_dev *idev)
 	__set_bit(INPUT_PROP_POINTER, idev->propbit);
 }
 
-static irqreturn_t fo_input_headset_handler(int irq, void *data)
-{
-	struct input_dev *idev = data;
-	struct regmap *regmap = input_get_drvdata(idev);
-	struct device *parent = idev->dev.parent;
-	unsigned int reg;
-	int err;
-
-	err = regmap_read(regmap, FOMCU_REG_INPUT_HEADSET, &reg);
-	if (err) {
-		dev_err(parent, "Failed to read headset states: %d\n", err);
-		return IRQ_NONE;
-	}
-
-	input_report_switch(idev, SW_HEADPHONE_INSERT, reg & FO_HS_HPPRESENT);
-	input_report_switch(idev, SW_MICROPHONE_INSERT, reg & FO_HS_MICPRESENT);
-	input_report_key(idev, KEY_PLAYPAUSE, reg & FO_HS_BTN_A);
-	input_report_key(idev, KEY_VOLUMEUP, reg & FO_HS_BTN_B);
-	input_report_key(idev, KEY_VOLUMEDOWN, reg & FO_HS_BTN_C);
-	input_report_key(idev, KEY_VOICECOMMAND, reg & FO_HS_BTN_D);
-	input_sync(idev);
-
-	return IRQ_HANDLED;
-}
-
-static void fo_input_setup_headset(struct input_dev *idev)
-{
-	input_set_capability(idev, EV_SW, SW_HEADPHONE_INSERT);
-	input_set_capability(idev, EV_SW, SW_MICROPHONE_INSERT);
-	input_set_capability(idev, EV_KEY, KEY_PLAYPAUSE);
-	input_set_capability(idev, EV_KEY, KEY_VOLUMEUP);
-	input_set_capability(idev, EV_KEY, KEY_VOLUMEDOWN);
-	input_set_capability(idev, EV_KEY, KEY_VOICECOMMAND);
-}
-
 static irqreturn_t fo_input_swbtn_handler(int irq, void *data)
 {
 	struct input_dev *idev = data;
@@ -211,15 +169,8 @@ static const struct fo_input_config fo_input_configs[] = {
 		.setup = fo_input_setup_touch,
 	},
 	{
-		.name = "Flipper One Headset",
-		.phys = "flipper-one-input/input2",
-		.irq_name = "flipper-one-input-headset",
-		.handler = fo_input_headset_handler,
-		.setup = fo_input_setup_headset,
-	},
-	{
 		.name = "Flipper One Software Buttons",
-		.phys = "flipper-one-input/input3",
+		.phys = "flipper-one-input/input2",
 		.irq_name = "flipper-one-input-swbtn",
 		.handler = fo_input_swbtn_handler,
 		.setup = fo_input_setup_swbtn,
