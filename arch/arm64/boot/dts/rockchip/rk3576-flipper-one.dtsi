@@ -306,7 +306,7 @@
 
 	sound {
 		compatible = "simple-audio-card";
-		simple-audio-card,name = "On-board Analog NAU8822";
+		simple-audio-card,name = "Flipper One NAU8822";
 		simple-audio-card,bitclock-master = <&masterdai>;
 		simple-audio-card,format = "i2s";
 		simple-audio-card,frame-master = <&masterdai>;
