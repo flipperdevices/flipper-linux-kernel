@@ -349,7 +349,7 @@ static int fomcu_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, ret,
 				     "Failed to request MCU reset IRQ\n");
 
-	ret = devm_mfd_add_devices(&client->dev, PLATFORM_DEVID_AUTO,
+	ret = devm_mfd_add_devices(&client->dev, PLATFORM_DEVID_NONE,
 				   cells, ARRAY_SIZE(cells), NULL, 0,
 				   regmap_irq_get_domain(irq_data));
 	if (ret)
